@@ -1,40 +1,54 @@
+// Monthly assumptions updater.
+//
+// Asks an OpenAI model (with web search) for evidence-based changes to a fixed
+// list of near-term parameters, then applies only the changes that pass three
+// guardrails:
+//   1. Allow-list: the parameter must be in scripts/updater/rules.mjs. Structural
+//      settings (financing tiers and channels, demand-response and value-per-token
+//      structure, scenarios, post-2030 blocks) can only be recommended in the log.
+//   2. Bounds: each value must stay in its allowed range, move no more than a set
+//      step per month, and stay within a set distance of the calibrated base.
+//   3. Model check: every scenario must still run cleanly, and base-case capex,
+//      AI revenue and installed GW for 2026-2030 may not move by more than 25%.
+// If the model check fails, nothing is applied: the run writes a "rejected" log
+// entry and exits with an error so the GitHub Action shows red.
+//
+// Env:
+//   OPENAI_API_KEY         required unless UPDATER_MOCK_RESPONSE is set
+//   OPENAI_MODEL           default gpt-4.1
+//   UPDATER_MOCK_RESPONSE  path to a JSON file used instead of calling OpenAI (testing)
+//   DRY_RUN=1              report only; write nothing
+
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { loadModel, runChecks, compareBase } from './updater/model.mjs';
+import { buildCatalog, describeCatalog, checkChange, applyChange } from './updater/rules.mjs';
 
 const ROOT = process.cwd();
 const SOURCES_PATH = path.join(ROOT, 'scripts', 'assumption-sources.json');
 const ASSUMPTION_OVERRIDES_PATH = path.join(ROOT, 'src', 'data', 'assumptionOverrides.json');
 const NODE_OVERRIDES_PATH = path.join(ROOT, 'src', 'data', 'nodesOverrides.json');
-const ASSUMPTIONS_PATH = path.join(ROOT, 'src', 'data', 'assumptions.js');
-const NODES_PATH = path.join(ROOT, 'src', 'data', 'nodes.js');
 
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
-if (!OPENAI_API_KEY) {
-  console.error('Missing OPENAI_API_KEY. Set it locally (export OPENAI_API_KEY=...) or add it as a GitHub Actions secret named OPENAI_API_KEY (repo Settings > Secrets and variables > Actions).');
+const MODEL = process.env.OPENAI_MODEL || 'gpt-4.1';
+const MOCK = process.env.UPDATER_MOCK_RESPONSE;
+const DRY_RUN = process.env.DRY_RUN === '1';
+const MAX_CHANGES = 20;
+const MAX_LOG_ENTRIES = 24;
+
+if (!OPENAI_API_KEY && !MOCK) {
+  console.error('Missing OPENAI_API_KEY. Add it as a GitHub Actions secret named OPENAI_API_KEY (repo Settings > Secrets and variables > Actions).');
   process.exit(1);
 }
 
-const MODEL = process.env.OPENAI_MODEL || 'gpt-4.1';
-
-const pad2 = (value) => String(value).padStart(2, '0');
 const now = new Date();
+const pad2 = (v) => String(v).padStart(2, '0');
 const currentMonth = `${now.getUTCFullYear()}-${pad2(now.getUTCMonth() + 1)}`;
 const asOfDate = `${currentMonth}-01`;
 
-const isPlainObject = (value) => value && typeof value === 'object' && !Array.isArray(value);
-const deepMerge = (base, overrides) => {
-  if (!isPlainObject(overrides)) return base;
-  const merged = { ...base };
-  Object.entries(overrides).forEach(([key, value]) => {
-    if (isPlainObject(value) && isPlainObject(base?.[key])) {
-      merged[key] = deepMerge(base[key], value);
-    } else {
-      merged[key] = value;
-    }
-  });
-  return merged;
-};
-
+const isPlainObject = (v) => v && typeof v === 'object' && !Array.isArray(v);
+const clone = (v) => JSON.parse(JSON.stringify(v));
+const limitText = (text, max = 8000) => (text.length > max ? `${text.slice(0, max)}…` : text);
 const stripHtml = (html) => html
   .replace(/<script[\s\S]*?<\/script>/gi, ' ')
   .replace(/<style[\s\S]*?<\/style>/gi, ' ')
@@ -42,225 +56,250 @@ const stripHtml = (html) => html
   .replace(/\s+/g, ' ')
   .trim();
 
-const limitText = (text, max = 12000) => (text.length > max ? `${text.slice(0, max)}…` : text);
-
-async function readJson(filePath) {
+async function readJson(filePath, fallback) {
   try {
-    const raw = await fs.readFile(filePath, 'utf-8');
-    return JSON.parse(raw);
-  } catch (error) {
-    return null;
+    return JSON.parse(await fs.readFile(filePath, 'utf-8'));
+  } catch {
+    return fallback;
   }
 }
 
 async function fetchSource(url) {
   try {
     const response = await fetch(url, {
-      headers: {
-        'User-Agent': 'AI-forecasting-assumptions-bot/1.0'
-      }
+      headers: { 'User-Agent': 'AI-forecasting-assumptions-bot/1.0' },
+      signal: AbortSignal.timeout(20000)
     });
     const text = await response.text();
-    return {
-      url,
-      status: response.status,
-      ok: response.ok,
-      content: limitText(stripHtml(text))
-    };
+    return { url, status: response.status, content: response.ok ? limitText(stripHtml(text)) : '' };
   } catch (error) {
-    return {
-      url,
-      status: 0,
-      ok: false,
-      content: `Fetch failed: ${error.message}`
-    };
+    return { url, status: 0, content: '', error: error.message };
   }
+}
+
+const RESPONSE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    summary: { type: 'string' },
+    reasoning: { type: 'string' },
+    materialHeadlines: { type: 'array', items: { type: 'string' } },
+    sources: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { url: { type: 'string' }, note: { type: 'string' } },
+        required: ['url', 'note']
+      }
+    },
+    changes: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          path: { type: 'string' },
+          value: { type: ['number', 'null'] },
+          valueJson: { type: ['string', 'null'] },
+          rationale: { type: 'string' },
+          sourceUrl: { type: 'string' }
+        },
+        required: ['path', 'value', 'valueJson', 'rationale', 'sourceUrl']
+      }
+    },
+    recommendations: { type: 'string' }
+  },
+  required: ['summary', 'reasoning', 'materialHeadlines', 'sources', 'changes', 'recommendations']
+};
+
+function buildPrompt(catalogText, baseOutputs, fetchedSources) {
+  return `You maintain the assumptions of an AI-infrastructure forecasting model (AI datacenter capex, GW, token demand, supply chain, financing; global ex-China). Today is ${now.toISOString().slice(0, 10)}. The model's year1 block is calendar 2026, year2 is 2027, ..., year5 is 2030.
+
+TASK
+Search the web for material new evidence from roughly the last 4-6 weeks (earnings, guidance, capex plans, token/usage disclosures, chip/HBM/packaging capacity, power and datacenter build data, token and GPU rental pricing, lab revenue and financing). Then propose changes ONLY where new evidence clearly justifies them. No change is the right answer for most parameters in most months. Never change a value just to "refresh" it.
+
+RULES
+- You may only change parameters in the table below, using the exact path. Anything else will be rejected.
+- Each value must stay in its allowed range and move no more than the stated max per month. Larger moves are rejected.
+- At most ${MAX_CHANGES} changes. Every change needs a rationale and a sourceUrl you actually used.
+- For numeric parameters set "value" and leave "valueJson" null. For committedExpansions set "valueJson" to the FULL list as a JSON string (it replaces the current list) and leave "value" null.
+- Growth values are annual fractions (1.5 = +150% = 2.5x). Efficiency, price-change and utilization values are fractions.
+- Changes to anything not in the table (financing tiers/channels, the demand-response and value-per-token structure, scenarios, years after 2030) go in "recommendations" as text; they are not applied.
+- The update is also rejected as a whole if it moves base-case capex, AI revenue or installed GW for any year 2026-2030 by more than 25%.
+
+CURRENT BASE-CASE OUTPUTS (capex and revenue $B, installed GW IT, by year)
+${JSON.stringify(baseOutputs)}
+
+PARAMETERS (path | current value | allowed range | max move per month)
+${catalogText}
+
+FETCHED PAGES (may be partial; search the web for more)
+${JSON.stringify(fetchedSources)}
+`;
+}
+
+async function callOpenAI(prompt) {
+  const body = (tools) => JSON.stringify({
+    model: MODEL,
+    ...(tools ? { tools } : {}),
+    input: [
+      { role: 'system', content: 'You update forecasting-model assumptions from current evidence. Be conservative: only change what new, cited evidence clearly supports, and explain every change.' },
+      { role: 'user', content: prompt }
+    ],
+    text: { format: { type: 'json_schema', name: 'assumption_update', strict: true, schema: RESPONSE_SCHEMA } }
+  });
+  // Prefer web search; fall back to no tools if the model or account lacks it.
+  const attempts = [[{ type: 'web_search' }], [{ type: 'web_search_preview' }], null];
+  let lastError = '';
+  for (const tools of attempts) {
+    const response = await fetch('https://api.openai.com/v1/responses', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${OPENAI_API_KEY}` },
+      body: body(tools),
+      signal: AbortSignal.timeout(600000)
+    });
+    if (response.ok) {
+      const result = await response.json();
+      const text = result?.output_text
+        ?? result?.output?.filter((item) => item.type === 'message')
+          .flatMap((item) => item.content || [])
+          .filter((c) => c?.type === 'output_text')
+          .map((c) => c.text)
+          .find((t) => typeof t === 'string' && t.trim());
+      if (!text) throw new Error(`No output text in OpenAI response: ${limitText(JSON.stringify(result), 2000)}`);
+      console.log(`OpenAI call succeeded (${tools ? tools[0].type : 'no tools'}).`);
+      return JSON.parse(text);
+    }
+    lastError = `${response.status} ${await response.text()}`;
+    // Only retry without the tool when the tool itself was refused
+    if (response.status !== 400 || !/tool|web_search/i.test(lastError)) break;
+    console.warn(`Retrying without ${tools?.[0]?.type}: ${limitText(lastError, 300)}`);
+  }
+  throw new Error(`OpenAI request failed: ${lastError}`);
 }
 
 async function main() {
-  const sourceConfig = await readJson(SOURCES_PATH);
-  const sources = sourceConfig?.sources || [];
+  const assumptionOverrides = await readJson(ASSUMPTION_OVERRIDES_PATH, {});
+  const nodeOverrides = await readJson(NODE_OVERRIDES_PATH, { nodes: {}, updateLog: [] });
+  const originalAssumptionText = JSON.stringify(assumptionOverrides, null, 2) + '\n';
+  const originalNodeText = JSON.stringify(nodeOverrides, null, 2) + '\n';
 
-  const [assumptionOverrides, nodeOverrides, assumptionsText, nodesText] = await Promise.all([
-    readJson(ASSUMPTION_OVERRIDES_PATH),
-    readJson(NODE_OVERRIDES_PATH),
-    fs.readFile(ASSUMPTIONS_PATH, 'utf-8'),
-    fs.readFile(NODES_PATH, 'utf-8')
-  ]);
-
-  const fetchedSources = [];
-  for (const url of sources) {
-    fetchedSources.push(await fetchSource(url));
+  // 1. Current model: parameter catalog and base-case outputs
+  const before = await loadModel(ROOT);
+  const beforeCheck = runChecks(before);
+  if (beforeCheck.problems.length) {
+    throw new Error(`Model fails its checks before any update: ${beforeCheck.problems.join(' | ')}`);
   }
+  const catalog = buildCatalog(before, now);
+  const byPath = new Map(catalog.map((p) => [p.path, p]));
 
-  const prompt = `You are updating monthly AI infrastructure assumptions.
-Purpose: produce accurate, reasonable forecasts tied to the most recent month and near-term outlook (next month), improving medium/long-term projections (6+ months to years). Use prior estimates as the base, only changing values if there is material new evidence.
-
-Return JSON only, following the schema. Include a concise reasoning log that references the sources and highlights what changed vs the prior month.
-
-STRUCTURE REQUIREMENTS (values placed elsewhere are silently ignored by the app):
-- assumptionOverrides must have top-level keys among "demand", "efficiency", "supply", "financing", "build", "costs". For demand/efficiency/supply, keys MUST be time-block keys (year1, year2, year3, year4, year5, years6_10, years11_15, years16_20), and inside each block use the same nested paths as the base assumptions file (e.g. {"demand": {"year1": {"inferenceGrowth": {"consumer": 1.5}}}}). The model starts in January of the year after FLEET_ANCHOR.asOfYearEnd, so year1 is that calendar year.
-- "financing" follows FINANCING_ASSUMPTIONS_BASE: "scalars" and "baseYear" merge key by key; "paths" (priceChange, utilization) are keyed by calendar year as strings (e.g. {"financing": {"paths": {"utilization": {"2027": 0.55}}}}). "tiers" and "channels" are ARRAYS that replace the whole default array, so if you change either, return every element with every field. Capex per GW is NOT an input: it is built bottom-up from "costs".
-- "costs" updates unit prices in COST_ASSUMPTIONS_BASE, keyed by input id: {"costs": {"host_dram": {"price": 10, "change": {"year2": 0.05}}}}. price is the January price of the model's first year; change is the annual price change per time block. Prefer contract prices over spot, global ex-China, and cite the source in the change rationale.
-- "build" follows BUILD_ASSUMPTIONS_BASE (pipeline, procurement, demandResponse), merged key by key; onTimeShareSchedule is an array that replaces the default.
-- Growth rates are measured-token growth (Google/OpenAI/OpenRouter disclosures already include reasoning and agent-chain length), so do not add separate intensity growth for years 1-5.
-- supply.expansionRates are exogenous baseline growth and must stay 0: supply growth is endogenous (demand signals, lead times, shared physical pools, funding).
-- nodeOverrides must nest every node under a top-level "nodes" key, keyed by node id (e.g. {"nodes": {"hbm_stacks": {"startingCapacity": 8000000}}}). Do NOT include an "updateLog" key inside nodeOverrides; the update log is supplied separately via updateLogEntry.
-- Node fields the model reads: startingCapacity (monthly output at the model start), committedExpansions (dated after the model start), yieldSimpleLoss / stacked-yield fields, maxCapacityUtilization, elasticityLong, leadTimeDebottleneck, and inputIntensity ONLY for abf_substrate, liquid_cooling, osat_test, rack_pdu, cpu_server, dpu_nic, switch_asics, optical_transceivers and infiniband_cables. All other intensities are derived from TRANSLATION_INTENSITIES.
-- Only set maxAnnualExpansion / maxAnnualExpansionSchedule for genuine physical ramp limits (today: euv_tools, power_generation) and say why in the change rationale. Never add growth caps to other nodes.
-- TRANSLATION_INTENSITIES, SHARED_SUPPLY_POOLS and FLEET_ANCHOR cannot be overridden. Put any recommended change to them in the reasoning log instead.
-
-Current month: ${currentMonth}
-As-of date: ${asOfDate}
-
-Base assumptions file (for context, do not rewrite):\n${limitText(assumptionsText, 60000)}
-
-Base nodes file (for context, do not rewrite):\n${limitText(nodesText, 60000)}
-
-Prior assumption overrides (your baseline for updates):\n${JSON.stringify(assumptionOverrides, null, 2)}
-
-Prior node overrides (your baseline for updates):\n${JSON.stringify(nodeOverrides, null, 2)}
-
-Fetched sources (scraped, use what is relevant):\n${JSON.stringify(fetchedSources, null, 2)}
-`;
-
-  const response = await fetch('https://api.openai.com/v1/responses', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${OPENAI_API_KEY}`
-    },
-    body: JSON.stringify({
-      model: MODEL,
-      input: [
-        {
-          role: 'system',
-          content: 'You are GPT. Your task is to update monthly assumptions and node baselines using current data. Be conservative with changes and explain them clearly.'
-        },
-        {
-          role: 'user',
-          content: prompt
-        }
-      ],
-      text: {
-        format: {
-          type: 'json_schema',
-          name: 'assumption_update',
-          // strict mode is off because assumptionOverrides/nodeOverrides are
-          // free-form objects (additionalProperties: true), which strict rejects.
-          strict: false,
-          schema: {
-            type: 'object',
-            additionalProperties: false,
-            properties: {
-              assumptionOverrides: { type: 'object', additionalProperties: true },
-              nodeOverrides: { type: 'object', additionalProperties: true },
-              updateLogEntry: {
-                type: 'object',
-                additionalProperties: false,
-                properties: {
-                  month: { type: 'string' },
-                  createdAt: { type: 'string' },
-                  summary: { type: 'string' },
-                  reasoning: { type: 'string' },
-                  materialHeadlines: { type: 'array', items: { type: 'string' } },
-                  sources: {
-                    type: 'array',
-                    items: {
-                      type: 'object',
-                      additionalProperties: false,
-                      properties: {
-                        url: { type: 'string' },
-                        note: { type: 'string' }
-                      },
-                      required: ['url', 'note']
-                    }
-                  },
-                  changes: {
-                    type: 'array',
-                    items: {
-                      type: 'object',
-                      additionalProperties: false,
-                      properties: {
-                        target: { type: 'string' },
-                        field: { type: 'string' },
-                        previous: { type: 'string' },
-                        next: { type: 'string' },
-                        rationale: { type: 'string' }
-                      },
-                      required: ['target', 'field', 'previous', 'next', 'rationale']
-                    }
-                  }
-                },
-                required: ['month', 'createdAt', 'summary', 'reasoning', 'materialHeadlines', 'sources', 'changes']
-              }
-            },
-            required: ['assumptionOverrides', 'nodeOverrides', 'updateLogEntry']
-          }
-        }
-      }
-    })
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`OpenAI request failed: ${response.status} ${errorText}`);
-  }
-
-  const result = await response.json();
-  const outputText = result?.output_text
-    ?? result?.output
-      ?.filter((item) => item.type === 'message')
-      .flatMap((item) => item.content || [])
-      .filter((content) => content?.type === 'output_text')
-      .map((content) => content?.text)
-      .find((text) => typeof text === 'string' && text.trim().length > 0);
-  if (!outputText) {
-    throw new Error(`No output text in OpenAI response. Raw response: ${limitText(JSON.stringify(result), 2000)}`);
-  }
-
+  // 2. Ask the model for changes
   let parsed;
-  try {
-    parsed = JSON.parse(outputText);
-  } catch (error) {
-    throw new Error(`OpenAI returned invalid JSON: ${error.message}\n${limitText(outputText, 2000)}`);
+  if (MOCK) {
+    parsed = JSON.parse(await fs.readFile(MOCK, 'utf-8'));
+    console.log(`Using mock response from ${MOCK}`);
+  } else {
+    const sources = (await readJson(SOURCES_PATH, {}))?.sources || [];
+    const fetched = [];
+    for (const url of sources) fetched.push(await fetchSource(url));
+    const prompt = buildPrompt(describeCatalog(catalog), beforeCheck.base, fetched.filter((f) => f.content));
+    parsed = await callOpenAI(prompt);
   }
-  if (!isPlainObject(parsed.assumptionOverrides) || !isPlainObject(parsed.nodeOverrides) || !isPlainObject(parsed.updateLogEntry)) {
-    throw new Error(`OpenAI response missing expected keys. Got: ${Object.keys(parsed).join(', ')}`);
-  }
-  const mergedAssumptions = deepMerge(assumptionOverrides || {}, parsed.assumptionOverrides || {});
+  if (!isPlainObject(parsed) || !Array.isArray(parsed.changes)) throw new Error('Model response missing "changes" list');
 
-  // Defensive fixups: node overrides must live under a "nodes" key, and the
-  // updateLog history must never be overwritten by model output (arrays merge
-  // by replacement, so an echoed updateLog would truncate history).
-  let nodePatch = parsed.nodeOverrides || {};
-  delete nodePatch.updateLog;
-  if (!isPlainObject(nodePatch.nodes) && Object.keys(nodePatch).length > 0) {
-    console.warn('nodeOverrides missing "nodes" wrapper; wrapping model output.');
-    nodePatch = { nodes: nodePatch };
+  // 3. Guardrails 1-2: allow-list and bounds, change by change
+  const accepted = [];
+  const rejected = [];
+  const proposed = parsed.changes.slice(0, MAX_CHANGES);
+  for (const c of parsed.changes.slice(MAX_CHANGES)) rejected.push({ path: c?.path, reason: `over the ${MAX_CHANGES}-change limit` });
+  const seen = new Set();
+  for (const c of proposed) {
+    const param = byPath.get(c?.path);
+    if (!param) { rejected.push({ path: c?.path, reason: 'not an allowed parameter' }); continue; }
+    if (seen.has(c.path)) { rejected.push({ path: c.path, reason: 'duplicate change' }); continue; }
+    seen.add(c.path);
+    const raw = param.kind === 'expansions' ? c.valueJson : c.value;
+    const check = checkChange(param, raw, now);
+    if (!check.ok) { rejected.push({ path: c.path, value: raw, reason: check.reason }); continue; }
+    accepted.push({ path: c.path, previous: param.current, next: check.value, rationale: c.rationale || '', sourceUrl: c.sourceUrl || '' });
   }
-  const mergedNodes = deepMerge(nodeOverrides || {}, nodePatch);
 
-  mergedAssumptions.metadata = {
-    ...(mergedAssumptions.metadata || {}),
-    asOfDate
+  // 4. Guardrail 3: apply, rerun every scenario, compare the base case
+  const candidateAssumptions = clone(assumptionOverrides);
+  const candidateNodes = clone(nodeOverrides);
+  for (const a of accepted) applyChange(candidateAssumptions, candidateNodes, a.path, a.next);
+  candidateAssumptions.metadata = { ...(candidateAssumptions.metadata || {}), asOfDate };
+
+  let status = accepted.length ? 'applied' : 'no changes';
+  let modelCheck = { problems: [], flags: [], deltas: {} };
+  if (accepted.length) {
+    await fs.writeFile(ASSUMPTION_OVERRIDES_PATH, JSON.stringify(candidateAssumptions, null, 2) + '\n');
+    await fs.writeFile(NODE_OVERRIDES_PATH, JSON.stringify(candidateNodes, null, 2) + '\n');
+    try {
+      const after = await loadModel(ROOT);
+      const afterCheck = runChecks(after);
+      const cmp = compareBase(beforeCheck.base, afterCheck.base);
+      modelCheck = { problems: afterCheck.problems, flags: cmp.flags, deltas: cmp.deltas };
+    } catch (error) {
+      modelCheck.problems.push(`model failed to load: ${error.message}`);
+    }
+    if (modelCheck.problems.length || modelCheck.flags.length) status = 'rejected';
+  }
+
+  // 5. Write (or restore) and log
+  const fmt = (v) => (Array.isArray(v) ? JSON.stringify(v) : String(v));
+  const entry = {
+    month: currentMonth,
+    createdAt: now.toISOString(),
+    status,
+    summary: status === 'rejected'
+      ? `REJECTED: the proposed changes failed the model check, so none were applied. ${parsed.summary || ''}`
+      : (parsed.summary || ''),
+    reasoning: parsed.reasoning || '',
+    materialHeadlines: Array.isArray(parsed.materialHeadlines) ? parsed.materialHeadlines.slice(0, 10) : [],
+    sources: Array.isArray(parsed.sources) ? parsed.sources.slice(0, 20) : [],
+    // Shown in the app: only changes actually applied
+    changes: status === 'applied'
+      ? accepted.map((a) => {
+        const i = a.path.lastIndexOf('.');
+        return { target: a.path.slice(0, i), field: a.path.slice(i + 1), previous: fmt(a.previous), next: fmt(a.next), rationale: `${a.rationale}${a.sourceUrl ? ` (${a.sourceUrl})` : ''}` };
+      })
+      : [],
+    proposedButNotApplied: [
+      ...(status === 'rejected' ? accepted.map((a) => ({ path: a.path, value: a.next, reason: 'whole update rejected by model check' })) : []),
+      ...rejected
+    ],
+    modelCheck,
+    recommendations: parsed.recommendations || ''
   };
 
-  const updateLogEntry = {
-    ...parsed.updateLogEntry,
-    month: parsed.updateLogEntry.month || currentMonth,
-    createdAt: parsed.updateLogEntry.createdAt || new Date().toISOString()
-  };
+  console.log(JSON.stringify({ status, accepted: accepted.length, rejected, modelCheck }, null, 2));
 
-  mergedNodes.updateLog = [updateLogEntry, ...(mergedNodes.updateLog || [])];
+  if (DRY_RUN) {
+    await fs.writeFile(ASSUMPTION_OVERRIDES_PATH, originalAssumptionText);
+    await fs.writeFile(NODE_OVERRIDES_PATH, originalNodeText);
+    console.log('Dry run: no files changed.');
+    return status;
+  }
 
-  await fs.writeFile(ASSUMPTION_OVERRIDES_PATH, JSON.stringify(mergedAssumptions, null, 2) + '\n');
-  await fs.writeFile(NODE_OVERRIDES_PATH, JSON.stringify(mergedNodes, null, 2) + '\n');
-
-  console.log('Assumption overrides updated.');
+  const finalAssumptions = status === 'applied' ? candidateAssumptions : { ...assumptionOverrides, metadata: { ...(assumptionOverrides.metadata || {}), asOfDate } };
+  const finalNodes = status === 'applied' ? candidateNodes : clone(nodeOverrides);
+  finalNodes.updateLog = [entry, ...(nodeOverrides.updateLog || [])].slice(0, MAX_LOG_ENTRIES);
+  await fs.writeFile(ASSUMPTION_OVERRIDES_PATH, JSON.stringify(finalAssumptions, null, 2) + '\n');
+  await fs.writeFile(NODE_OVERRIDES_PATH, JSON.stringify(finalNodes, null, 2) + '\n');
+  console.log(`Update ${status}.`);
+  return status;
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+main()
+  .then((status) => {
+    if (status === 'rejected') {
+      console.error('::error::Monthly update rejected by the model check; no assumptions changed. See the update log entry.');
+      process.exit(2);
+    }
+  })
+  .catch(async (error) => {
+    console.error(error);
+    process.exit(1);
+  });

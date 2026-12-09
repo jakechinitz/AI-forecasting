@@ -5,9 +5,14 @@ on:
     - cron: '0 6 1 * *'
   workflow_dispatch: {}
 
+concurrency:
+  group: monthly-assumptions
+  cancel-in-progress: false
+
 jobs:
   update-assumptions:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -17,14 +22,27 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: '22'
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      # Applies only allow-listed, bounded changes that pass the model check
+      # (see scripts/update-assumptions.mjs). A rejected update exits non-zero
+      # after writing its log entry, so the commit step still runs.
       - name: Run monthly update
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_MODEL: gpt-4.1
         run: node scripts/update-assumptions.mjs
+      - name: Build check
+        id: build
+        if: success()
+        run: npm run build
+      # Commits an applied update (after a clean build) or a rejected update's
+      # log entry; never commits overrides that broke the build
       - name: Commit changes
+        if: always() && steps.build.outcome != 'failure' && steps.build.outcome != 'cancelled'
         run: |
-          if [ -n "$(git status --porcelain)" ]; then
+          if [ -n "$(git status --porcelain src/data/assumptionOverrides.json src/data/nodesOverrides.json)" ]; then
             git config user.name "assumptions-bot"
             git config user.email "assumptions-bot@users.noreply.github.com"
             git add src/data/assumptionOverrides.json src/data/nodesOverrides.json
