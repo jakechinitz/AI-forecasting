@@ -47,7 +47,7 @@ export const NODE_GROUP_MAP = Object.fromEntries(NODE_GROUPS.map((g) => [g.id, g
 // ========================================
 // NODE DEFINITIONS
 // ========================================
-const NODES_BASE = [
+export const NODES_BASE = [
   // ========================================
   // GROUP A: WORKLOADS (Demand Drivers)
   // ========================================

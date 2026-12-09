@@ -1,11 +1,14 @@
 {
+  "note": "Pages fetched before each monthly update and passed to the model as context. The model also searches the web. Keep pages that load without a login or JavaScript.",
   "sources": [
-    "https://www.nvidia.com/en-us/about-nvidia/financial-info/",
-    "https://investor.tsmc.com/english/quarterly-results/2024Q4",
-    "https://www.skhynix.com/ir/financial-report",
-    "https://investors.samsung.com/financials/quarterly-results",
-    "https://investors.micron.com/quarterly-results/default.aspx",
-    "https://www.spglobal.com/marketintelligence/en/news-insights/latest-news-headlines",
-    "https://www.reuters.com/technology/"
+    "https://ramp.com/data/ai-index",
+    "https://www.silicondata.com/products/forward-curve",
+    "https://openrouter.ai/rankings",
+    "https://nvidianews.nvidia.com/news/latest",
+    "https://news.skhynix.com/",
+    "https://www.trendforce.com/news/",
+    "https://www.anthropic.com/news",
+    "https://epoch.ai/data/ai-models",
+    "https://semianalysis.com/"
   ]
 }
