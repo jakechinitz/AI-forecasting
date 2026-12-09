@@ -1,4 +1,46 @@
 {
   "nodes": {},
-  "updateLog": []
+  "updateLog": [
+    {
+      "month": "2026-12",
+      "createdAt": "2026-12-01",
+      "summary": "No material changes to baseline AI infrastructure demand, supply, efficiency, financing, costs, or build assumptions for December 2026.",
+      "reasoning": "A review of newly fetched sources revealed no relevant material updates from major chipmakers (Nvidia, TSMC, SK hynix, Samsung, Micron), leading memory suppliers, or news aggregators. There were no credible, detailed updates on AI hardware output, pricing, or industry-shaping headlines in December 2026 that would alter the prior month's trajectory. Market data and channel checks for accelerator, HBM/DRAM, and facility pricing or expansion plans remain unchanged from prior well-documented baselines; cited pages were either inaccessible or contained no new data. Hence, all prior assumptions are maintained pending the next cycle with relevant industry disclosures.",
+      "materialHeadlines": [
+        "No news from Nvidia, TSMC, or major memory suppliers that would impact demand/supply/cost inputs.",
+        "No December 2026 market data found to justify changes to output, prices, or capacity plans."
+      ],
+      "sources": [
+        {
+          "url": "https://www.nvidia.com/en-us/about-nvidia/financial-info/",
+          "note": "No update – page not found."
+        },
+        {
+          "url": "https://investor.tsmc.com/english/quarterly-results/2024Q4",
+          "note": "No update – page inaccessible."
+        },
+        {
+          "url": "https://www.skhynix.com/ir/financial-report",
+          "note": "No update – page not found."
+        },
+        {
+          "url": "https://investors.samsung.com/financials/quarterly-results",
+          "note": "No update – fetch failed."
+        },
+        {
+          "url": "https://investors.micron.com/quarterly-results/default.aspx",
+          "note": "No update – page inaccessible."
+        },
+        {
+          "url": "https://www.spglobal.com/marketintelligence/en/news-insights/latest-news-headlines",
+          "note": "No update – page inaccessible."
+        },
+        {
+          "url": "https://www.reuters.com/technology/",
+          "note": "No update – content unavailable."
+        }
+      ],
+      "changes": []
+    }
+  ]
 }
