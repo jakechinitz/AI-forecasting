@@ -947,8 +947,9 @@ function AssumptionsTab({ assumptions, onAssumptionChange, onRunSimulation, isSi
             <div className="section">
               <h4 className="section-title">AI and GDP</h4>
               <p className="section-description">
-                {MACRO_ASSUMPTIONS.scope}. GDP without AI grows at the 1990-2025 nominal rate
-                ({(MACRO_ASSUMPTIONS.trendGrowth * 100).toFixed(1)}%/yr, ~2.5% real). AI adds measured output of
+                {MACRO_ASSUMPTIONS.scope}. Real GDP without AI grows at the 1990-2025 real rate
+                ({(MACRO_ASSUMPTIONS.trendGrowth * 100).toFixed(1)}%/yr); the model&apos;s nominal AI dollars are deflated at the
+                1990-2025 GDP deflator (~{(((1 + MACRO_ASSUMPTIONS.nominalTrendGrowth) / (1 + MACRO_ASSUMPTIONS.trendGrowth) - 1) * 100).toFixed(1)}%/yr). AI adds measured output of
                 {' '}{MACRO_ASSUMPTIONS.outputPerRevenue}× AI revenue plus {(MACRO_ASSUMPTIONS.capexAdditionality * 100).toFixed(0)}% of AI capex
                 (the part that does not displace other spending). Growth and the AI contribution are annual averages over each
                 block; levels are at the block&apos;s last year. The white-collar wage bill is {(MACRO_ASSUMPTIONS.whiteCollarShareOfGdp * 100).toFixed(0)}% of GDP.
@@ -960,15 +961,15 @@ function AssumptionsTab({ assumptions, onAssumptionChange, onRunSimulation, isSi
                     <tr>
                       <th className="assumptions-header-cell assumptions-header-label">Year</th>
                       <th className="assumptions-header-cell">
-                        <div className="assumptions-col-title">GDP w/o AI</div>
-                        <div className="assumptions-col-years">$T (trend)</div>
+                        <div className="assumptions-col-title">Real GDP w/o AI</div>
+                        <div className="assumptions-col-years">2025 $T (trend)</div>
                       </th>
                       <th className="assumptions-header-cell">
-                        <div className="assumptions-col-title">GDP with AI</div>
-                        <div className="assumptions-col-years">$T</div>
+                        <div className="assumptions-col-title">Real GDP with AI</div>
+                        <div className="assumptions-col-years">2025 $T</div>
                       </th>
                       <th className="assumptions-header-cell">
-                        <div className="assumptions-col-title">GDP Growth</div>
+                        <div className="assumptions-col-title">Real GDP Growth</div>
                         <div className="assumptions-col-years">%/yr</div>
                       </th>
                       <th className="assumptions-header-cell">
