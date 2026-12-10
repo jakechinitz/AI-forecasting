@@ -54,11 +54,11 @@ function buildSheet(annual, tiers, tierMeta, gates, spend, vintages, macro) {
 
   const mcol = (key) => (macro?.rows || []).map((r) => r[key]);
   const macroSection = macro ? [{
-    title: `Macro sanity check (${MACRO_ASSUMPTIONS.scope}; trend ${(MACRO_ASSUMPTIONS.trendGrowth * 100).toFixed(1)}%/yr = 1990-2025 rate)`,
+    title: `Macro sanity check (${MACRO_ASSUMPTIONS.scope}; real trend ${(MACRO_ASSUMPTIONS.trendGrowth * 100).toFixed(1)}%/yr = 1990-2025 rate)`,
     rows: [
-      { label: 'GDP without AI (1990-2025 trend)', unit: '$T', values: mcol('trendGdpT'), f: fmt.usdT },
-      { label: `GDP with AI (AI revenue × ${MACRO_ASSUMPTIONS.outputPerRevenue} + AI capex × ${MACRO_ASSUMPTIONS.capexAdditionality})`, unit: '$T', values: mcol('gdpT'), f: fmt.usdT, bold: true },
-      { label: 'GDP growth', unit: '%', values: mcol('gdpGrowth'), f: fmt.pct1, bold: true },
+      { label: 'Real GDP without AI (1990-2025 trend)', unit: '2025 $T', values: mcol('trendGdpT'), f: fmt.usdT },
+      { label: `Real GDP with AI (AI revenue × ${MACRO_ASSUMPTIONS.outputPerRevenue} + AI capex × ${MACRO_ASSUMPTIONS.capexAdditionality})`, unit: '2025 $T', values: mcol('gdpT'), f: fmt.usdT, bold: true },
+      { label: 'Real GDP growth', unit: '%', values: mcol('gdpGrowth'), f: fmt.pct1, bold: true },
       { label: '  from trend (percentage points)', unit: '%', values: mcol('trendContribution'), f: fmt.pct1 },
       { label: '  from AI (percentage points)', unit: '%', values: mcol('aiContribution'), f: fmt.pct1, bold: true },
       { label: '    of which AI capex (investment)', unit: '%', values: mcol('aiCapexContribution'), f: fmt.pct1 },
@@ -66,7 +66,7 @@ function buildSheet(annual, tiers, tierMeta, gates, spend, vintages, macro) {
       { label: 'AI uplift as share of GDP (level)', unit: '%', values: mcol('aiUpliftShare'), f: fmt.pct1 },
       { label: 'AI revenue as % of GDP', unit: '%', values: mcol('aiRevenueShareOfGdp'), f: fmt.pct1 },
       { label: 'AI capex as % of GDP', unit: '%', values: mcol('aiCapexShareOfGdp'), f: fmt.pct1 },
-      { label: `White-collar wage bill (${(MACRO_ASSUMPTIONS.whiteCollarShareOfGdp * 100).toFixed(0)}% of GDP)`, unit: '$T', values: mcol('whiteCollarWageBillT'), f: fmt.usdT },
+      { label: `White-collar wage bill (${(MACRO_ASSUMPTIONS.whiteCollarShareOfGdp * 100).toFixed(0)}% of GDP)`, unit: '2025 $T', values: mcol('whiteCollarWageBillT'), f: fmt.usdT },
       { label: 'AI revenue as % of white-collar wage bill', unit: '%', values: mcol('aiRevenueShareOfWageBill'), f: fmt.pct, highlight: true }
     ]
   }] : [];
@@ -372,9 +372,10 @@ function OutputsTab({ results, scenario }) {
         year&apos;s unmet-demand ratio, and fundable capex depends only on opening balances. Two fixes: revenue is capped at demand,
         and any shortfall is charged to cash (negative cash pays interest) rather than disappearing. Unfunded capex stays at zero
         while the funding gate is on; an operating deficit is cash owed beyond operating cash flow even with no capex.
-        The macro sanity check is output only: GDP without AI grows at the 1990-2025 nominal rate, and AI adds measured output
+        The macro sanity check is output only: real GDP without AI grows at the 1990-2025 real rate, and AI adds measured output
         (AI revenue × {MACRO_ASSUMPTIONS.outputPerRevenue}) plus the additional part of AI capex (× {MACRO_ASSUMPTIONS.capexAdditionality}); growth
-        contributions from trend and AI add up exactly. Settings are in MACRO_ASSUMPTIONS (assumptions.js).
+        contributions from trend and AI add up exactly. The model's nominal AI dollars are deflated at the 1990-2025 GDP deflator
+        (~{(((1 + MACRO_ASSUMPTIONS.nominalTrendGrowth) / (1 + MACRO_ASSUMPTIONS.trendGrowth) - 1) * 100).toFixed(1)}%/yr), so the macro rows are in 2025 dollars. Settings are in MACRO_ASSUMPTIONS (assumptions.js).
         Build deferred by funding sums each month&apos;s demanded, physically possible but unfunded deployments; that demand carries
         into later months, so it measures deferral, not permanent loss. In the CSV, % rows are in percent.
       </p>

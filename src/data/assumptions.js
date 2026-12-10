@@ -1197,22 +1197,30 @@ export const COST_ASSUMPTIONS = {
 };
 
 // ============================================
-// MACRO SANITY CHECK (Outputs tab)
+// MACRO SANITY CHECK (Outputs and Assumptions tabs)
 // ============================================
 // Puts AI revenue and capex next to GDP and the white-collar wage bill for the
-// same scope as the model (world ex-China, nominal US$). Output only: nothing
-// here feeds back into demand, build or funding.
-//   GDP = trend GDP without AI + AI uplift
-//   trend: 2025 GDP less the 2025 AI uplift, grown at the 1990-2025 nominal rate
-//   AI uplift = AI revenue × outputPerRevenue + AI capex × capexAdditionality
+// same scope as the model (world ex-China), in REAL 2025 US$. Output only:
+// nothing here feeds back into demand, build or funding.
+//   GDP = trend GDP without AI + AI uplift (all in 2025 $)
+//   trend: 2025 GDP less the 2025 AI uplift, grown at the 1990-2025 real rate
+//   AI uplift = (AI revenue × outputPerRevenue + AI capex × capexAdditionality)
+//               ÷ GDP deflator (the model's $ are nominal)
 // Growth contributions are exact: ΔTrend / GDP(t-1) + ΔAI uplift / GDP(t-1).
+// Shares of GDP and of the wage bill are the same in real or nominal terms.
 export const MACRO_ASSUMPTIONS = {
-  scope: 'World ex-China, nominal US$',
+  scope: 'World ex-China, real 2025 US$',
   baseYear: 2025,
   gdpBaseYearT: 97.5,
-  // ($22.6T world − $0.4T China in 1990) → ($117T − $19.6T in 2025):
-  // (97.5 / 22.2)^(1/35) − 1 ≈ 4.3%/yr nominal US$ (real ≈ 2.5%)
-  trendGrowth: 0.043,
+  // Real GDP growth at market exchange rates, 1990-2025: world ≈ 2.8-2.9%/yr
+  // (World Bank WDI), less China's ~0.6-0.7 pp contribution ≈ 2.4%/yr ex-China
+  trendGrowth: 0.024,
+  // Nominal US$ growth over the same period: ($22.6T world − $0.4T China in
+  // 1990) → ($117T − $19.6T in 2025) = (97.5 / 22.2)^(1/35) − 1 ≈ 4.3%/yr.
+  // The gap is the deflator used to turn the model's nominal $ into 2025 $:
+  // 1.043 / 1.024 − 1 ≈ 1.9%/yr. (A hedonic AI price index would deflate AI
+  // output far more and show a larger real AI contribution.)
+  nominalTrendGrowth: 0.043,
   // Pay of white-collar (office, professional, managerial) workers as a share
   // of GDP. US: ~$7-9T of ~$12T wages on ~$30T GDP (~27%); lower in emerging
   // economies, so ~18% across the ex-China world (~$17.5T in 2025)
