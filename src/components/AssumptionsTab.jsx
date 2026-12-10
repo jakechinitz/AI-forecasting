@@ -1,5 +1,6 @@
 import React, { useMemo, useState, useRef, useCallback, useEffect } from 'react';
-import { ASSUMPTION_SEGMENTS, GLOBAL_PARAMS, TRANSLATION_INTENSITIES } from '../data/assumptions.js';
+import { ASSUMPTION_SEGMENTS, GLOBAL_PARAMS, TRANSLATION_INTENSITIES, MACRO_ASSUMPTIONS } from '../data/assumptions.js';
+import { buildMacro } from '../engine/macro.js';
 import { ASSUMPTION_UPDATE_LOG } from '../data/nodes.js';
 import { formatNumber } from '../engine/calculations.js';
 
@@ -506,6 +507,37 @@ function AssumptionsTab({ assumptions, onAssumptionChange, onRunSimulation, isSi
     });
   }, [impliedAIs, results]);
 
+  // AI and GDP: macro sanity check (output only; MACRO_ASSUMPTIONS), shown at
+  // each block's end year with growth averaged over the block
+  const aiMacro = useMemo(() => {
+    const annual = results?.annual;
+    const macro = buildMacro(annual, MACRO_ASSUMPTIONS);
+    if (!macro) return null;
+    const byYear = new Map(macro.rows.map((r) => [r.year, r]));
+    const startYear = annual[0].year - 1;
+    let cumYears = 0;
+    const rows = timeBlocks.map((block, idx) => {
+      const n = BLOCK_YEARS[idx] || 1;
+      const from = startYear + cumYears;
+      cumYears += n;
+      const end = byYear.get(startYear + cumYears);
+      if (!end) return null;
+      const span = macro.rows.filter((r) => r.year > from && r.year <= from + n);
+      const prevGdp = from === MACRO_ASSUMPTIONS.baseYear ? MACRO_ASSUMPTIONS.gdpBaseYearT : byYear.get(from)?.gdpT;
+      return {
+        key: block.key,
+        trendGdpT: end.trendGdpT,
+        gdpT: end.gdpT,
+        gdpGrowth: prevGdp ? Math.pow(end.gdpT / prevGdp, 1 / n) - 1 : end.gdpGrowth,
+        aiContribution: span.reduce((s, r) => s + r.aiContribution, 0) / Math.max(1, span.length),
+        aiRevenueShareOfGdp: end.aiRevenueShareOfGdp,
+        aiCapexShareOfGdp: end.aiCapexShareOfGdp,
+        aiRevenueShareOfWageBill: end.aiRevenueShareOfWageBill
+      };
+    });
+    return { rows, crossover: macro.wageBillCrossoverYear };
+  }, [results, timeBlocks]);
+
   /* ── Check if a row is past the efficiency knee (diminishing returns) ── */
 
   const isRowPastAsymptote = useCallback((rowIdx) => {
@@ -904,6 +936,82 @@ function AssumptionsTab({ assumptions, onAssumptionChange, onRunSimulation, isSi
                         </tr>
                       );
                     })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* ── AI and GDP ── */}
+          {aiMacro && (
+            <div className="section">
+              <h4 className="section-title">AI and GDP</h4>
+              <p className="section-description">
+                {MACRO_ASSUMPTIONS.scope}. GDP without AI grows at the 1990-2025 nominal rate
+                ({(MACRO_ASSUMPTIONS.trendGrowth * 100).toFixed(1)}%/yr, ~2.5% real). AI adds measured output of
+                {' '}{MACRO_ASSUMPTIONS.outputPerRevenue}× AI revenue plus {(MACRO_ASSUMPTIONS.capexAdditionality * 100).toFixed(0)}% of AI capex
+                (the part that does not displace other spending). Growth and the AI contribution are annual averages over each
+                block; levels are at the block&apos;s last year. The white-collar wage bill is {(MACRO_ASSUMPTIONS.whiteCollarShareOfGdp * 100).toFixed(0)}% of GDP.
+                {' '}AI revenue passes it in {aiMacro.crossover || 'no year before the horizon'}.
+              </p>
+              <div className="assumptions-table-wrap">
+                <table className="assumptions-table assumptions-table--metrics">
+                  <thead>
+                    <tr>
+                      <th className="assumptions-header-cell assumptions-header-label">Year</th>
+                      <th className="assumptions-header-cell">
+                        <div className="assumptions-col-title">GDP w/o AI</div>
+                        <div className="assumptions-col-years">$T (trend)</div>
+                      </th>
+                      <th className="assumptions-header-cell">
+                        <div className="assumptions-col-title">GDP with AI</div>
+                        <div className="assumptions-col-years">$T</div>
+                      </th>
+                      <th className="assumptions-header-cell">
+                        <div className="assumptions-col-title">GDP Growth</div>
+                        <div className="assumptions-col-years">%/yr</div>
+                      </th>
+                      <th className="assumptions-header-cell">
+                        <div className="assumptions-col-title">From AI</div>
+                        <div className="assumptions-col-years">pp/yr</div>
+                      </th>
+                      <th className="assumptions-header-cell">
+                        <div className="assumptions-col-title">AI Revenue</div>
+                        <div className="assumptions-col-years">% of GDP</div>
+                      </th>
+                      <th className="assumptions-header-cell">
+                        <div className="assumptions-col-title">AI Capex</div>
+                        <div className="assumptions-col-years">% of GDP</div>
+                      </th>
+                      <th className="assumptions-header-cell">
+                        <div className="assumptions-col-title">AI Revenue</div>
+                        <div className="assumptions-col-years">% of white-collar pay</div>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {aiMacro.rows.map((row, idx) => row && (
+                      <tr key={row.key}>
+                        <td className="assumptions-label-cell assumptions-year-cell">
+                          <div className="assumptions-row-title">{timeBlocks[idx].label}</div>
+                          <div className="assumptions-row-help">{timeBlocks[idx].years}</div>
+                        </td>
+                        <td className="assumptions-input-cell"><span className="assumptions-metric">{row.trendGdpT.toFixed(0)}</span></td>
+                        <td className="assumptions-input-cell"><span className="assumptions-metric">{row.gdpT.toFixed(0)}</span></td>
+                        <td className="assumptions-input-cell"><span className="assumptions-metric">{(row.gdpGrowth * 100).toFixed(1)}%</span></td>
+                        <td className="assumptions-input-cell"><span className="assumptions-metric">{(row.aiContribution * 100).toFixed(1)}</span></td>
+                        <td className="assumptions-input-cell"><span className="assumptions-metric">{(row.aiRevenueShareOfGdp * 100).toFixed(1)}%</span></td>
+                        <td className="assumptions-input-cell"><span className="assumptions-metric">{(row.aiCapexShareOfGdp * 100).toFixed(1)}%</span></td>
+                        <td className="assumptions-input-cell">
+                          <span className="assumptions-metric" style={{
+                            fontWeight: 600,
+                            color: row.aiRevenueShareOfWageBill >= 1 ? 'var(--accent-danger)' : row.aiRevenueShareOfWageBill >= 0.5 ? 'var(--accent-warning)' : 'var(--text-primary)'
+                          }}>
+                            {(row.aiRevenueShareOfWageBill * 100).toFixed(0)}%
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
                   </tbody>
                 </table>
               </div>
