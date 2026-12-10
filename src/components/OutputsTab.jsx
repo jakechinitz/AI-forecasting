@@ -1,4 +1,6 @@
 import React, { useMemo, useState } from 'react';
+import { MACRO_ASSUMPTIONS } from '../data/assumptions.js';
+import { buildMacro } from '../engine/macro.js';
 
 /**
  * Excel-style annual output sheet. Every number links to the simulation
@@ -16,6 +18,7 @@ const fmt = {
   x: (v) => (v == null || !Number.isFinite(v) ? '' : `${v.toFixed(2)}x`),
   num1: (v) => (v == null ? '' : v.toFixed(1)),
   num2: (v) => (v == null ? '' : v.toFixed(2)),
+  usdT: (v) => (v == null ? '' : v.toFixed(1)),
   yrs: (v) => (v == null || !Number.isFinite(v) ? 'n/a' : v.toFixed(1)),
   payback: (v) => (v == null ? '' : Number.isFinite(v) ? v.toFixed(1) : 'never'),
   text: (v) => (v == null ? '' : String(v)),
@@ -38,7 +41,7 @@ const SPEND_GROUP_TITLES = {
   embedded: 'Supplier value inside the ex-HBM accelerator price (not added to totals)', opex: 'Operating spend (not capex)'
 };
 
-function buildSheet(annual, tiers, tierMeta, gates, spend, vintages) {
+function buildSheet(annual, tiers, tierMeta, gates, spend, vintages, macro) {
   const col = (key) => annual.map((r) => r[key]);
   const vintageByYear = new Map((vintages || []).map((v) => [v.year, v]));
   const vcol = (key) => annual.map((r) => vintageByYear.get(r.year)?.[key] ?? null);
@@ -48,6 +51,25 @@ function buildSheet(annual, tiers, tierMeta, gates, spend, vintages) {
     if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
     return a.localeCompare(b);
   });
+
+  const mcol = (key) => (macro?.rows || []).map((r) => r[key]);
+  const macroSection = macro ? [{
+    title: `Macro sanity check (${MACRO_ASSUMPTIONS.scope}; trend ${(MACRO_ASSUMPTIONS.trendGrowth * 100).toFixed(1)}%/yr = 1990-2025 rate)`,
+    rows: [
+      { label: 'GDP without AI (1990-2025 trend)', unit: '$T', values: mcol('trendGdpT'), f: fmt.usdT },
+      { label: `GDP with AI (AI revenue × ${MACRO_ASSUMPTIONS.outputPerRevenue} + AI capex × ${MACRO_ASSUMPTIONS.capexAdditionality})`, unit: '$T', values: mcol('gdpT'), f: fmt.usdT, bold: true },
+      { label: 'GDP growth', unit: '%', values: mcol('gdpGrowth'), f: fmt.pct1, bold: true },
+      { label: '  from trend (percentage points)', unit: '%', values: mcol('trendContribution'), f: fmt.pct1 },
+      { label: '  from AI (percentage points)', unit: '%', values: mcol('aiContribution'), f: fmt.pct1, bold: true },
+      { label: '    of which AI capex (investment)', unit: '%', values: mcol('aiCapexContribution'), f: fmt.pct1 },
+      { label: '    of which AI use (productivity)', unit: '%', values: mcol('aiUseContribution'), f: fmt.pct1 },
+      { label: 'AI uplift as share of GDP (level)', unit: '%', values: mcol('aiUpliftShare'), f: fmt.pct1 },
+      { label: 'AI revenue as % of GDP', unit: '%', values: mcol('aiRevenueShareOfGdp'), f: fmt.pct1 },
+      { label: 'AI capex as % of GDP', unit: '%', values: mcol('aiCapexShareOfGdp'), f: fmt.pct1 },
+      { label: `White-collar wage bill (${(MACRO_ASSUMPTIONS.whiteCollarShareOfGdp * 100).toFixed(0)}% of GDP)`, unit: '$T', values: mcol('whiteCollarWageBillT'), f: fmt.usdT },
+      { label: 'AI revenue as % of white-collar wage bill', unit: '%', values: mcol('aiRevenueShareOfWageBill'), f: fmt.pct, highlight: true }
+    ]
+  }] : [];
 
   const sections = [
     {
@@ -77,6 +99,7 @@ function buildSheet(annual, tiers, tierMeta, gates, spend, vintages) {
         { label: 'Build growth', unit: '%', values: col('buildGrowth'), f: fmt.pct }
       ]
     },
+    ...macroSection,
     {
       title: 'Construction pipeline and stranded chips',
       rows: [
@@ -242,9 +265,10 @@ function OutputsTab({ results, scenario }) {
   const annual = results?.annual || [];
   const fin = results?.financing;
 
+  const macro = useMemo(() => buildMacro(annual, MACRO_ASSUMPTIONS), [annual]);
   const sections = useMemo(
-    () => (fin ? buildSheet(annual, fin.tiers, fin.tierMeta, results?.gates, results?.spend, fin.vintages) : []),
-    [annual, fin, results]
+    () => (fin ? buildSheet(annual, fin.tiers, fin.tierMeta, results?.gates, results?.spend, fin.vintages, macro) : []),
+    [annual, fin, results, macro]
   );
 
   if (!fin || !annual.length) {
@@ -299,6 +323,7 @@ function OutputsTab({ results, scenario }) {
       <div className="sheet-summary">
         <div><span className="sheet-summary-label">Funding constraint</span><span>{fin.applyConstraint ? 'Binds the build' : 'Check only'}</span></div>
         <div><span className="sheet-summary-label">System self-funding year</span><span>{sfy.system || 'Beyond horizon'}</span></div>
+        <div><span className="sheet-summary-label">AI revenue passes white-collar wage bill</span><span>{macro?.wageBillCrossoverYear || 'Beyond horizon'}</span></div>
         {fin.tierMeta.map((t) => (
           <div key={t.id}><span className="sheet-summary-label">Tier {t.id} self-funding</span><span>{sfy[t.id] || 'Beyond horizon'}</span></div>
         ))}
@@ -347,6 +372,9 @@ function OutputsTab({ results, scenario }) {
         year&apos;s unmet-demand ratio, and fundable capex depends only on opening balances. Two fixes: revenue is capped at demand,
         and any shortfall is charged to cash (negative cash pays interest) rather than disappearing. Unfunded capex stays at zero
         while the funding gate is on; an operating deficit is cash owed beyond operating cash flow even with no capex.
+        The macro sanity check is output only: GDP without AI grows at the 1990-2025 nominal rate, and AI adds measured output
+        (AI revenue × {MACRO_ASSUMPTIONS.outputPerRevenue}) plus the additional part of AI capex (× {MACRO_ASSUMPTIONS.capexAdditionality}); growth
+        contributions from trend and AI add up exactly. Settings are in MACRO_ASSUMPTIONS (assumptions.js).
         Build deferred by funding sums each month&apos;s demanded, physically possible but unfunded deployments; that demand carries
         into later months, so it measures deferral, not permanent loss. In the CSV, % rows are in percent.
       </p>
