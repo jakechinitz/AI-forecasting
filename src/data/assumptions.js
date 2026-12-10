@@ -1197,6 +1197,42 @@ export const COST_ASSUMPTIONS = {
 };
 
 // ============================================
+// MACRO SANITY CHECK (Outputs tab)
+// ============================================
+// Puts AI revenue and capex next to GDP and the white-collar wage bill for the
+// same scope as the model (world ex-China, nominal US$). Output only: nothing
+// here feeds back into demand, build or funding.
+//   GDP = trend GDP without AI + AI uplift
+//   trend: 2025 GDP less the 2025 AI uplift, grown at the 1990-2025 nominal rate
+//   AI uplift = AI revenue × outputPerRevenue + AI capex × capexAdditionality
+// Growth contributions are exact: ΔTrend / GDP(t-1) + ΔAI uplift / GDP(t-1).
+export const MACRO_ASSUMPTIONS = {
+  scope: 'World ex-China, nominal US$',
+  baseYear: 2025,
+  gdpBaseYearT: 97.5,
+  // ($22.6T world − $0.4T China in 1990) → ($117T − $19.6T in 2025):
+  // (97.5 / 22.2)^(1/35) − 1 ≈ 4.3%/yr nominal US$ (real ≈ 2.5%)
+  trendGrowth: 0.043,
+  // Pay of white-collar (office, professional, managerial) workers as a share
+  // of GDP. US: ~$7-9T of ~$12T wages on ~$30T GDP (~27%); lower in emerging
+  // economies, so ~18% across the ex-China world (~$17.5T in 2025)
+  whiteCollarShareOfGdp: 0.18,
+  // Measured GDP per $1 of AI revenue. Buyers keep most of the value (labs
+  // capture maybe 25-30% of it), but only part shows up in measured GDP:
+  // consumer surplus is not counted and displaced workers are only partly
+  // re-employed. 1 = output rises by what AI costs; 3-4 = all value, fully
+  // re-employed labor.
+  outputPerRevenue: 1.5,
+  // Share of AI capex that adds to demand rather than displacing other
+  // investment or consumption (1 = fully additional, as headline
+  // "capex added X pp to GDP" figures assume)
+  capexAdditionality: 0.5,
+  // 2025 starting points (the model's first simulated year is 2026)
+  base2025: { aiRevenueB: 90, aiCapexB: 550 },
+  source: 'World Bank WDI (world GDP 1990, current US$), IMF WEO 2025 (world ≈ $117T, China ≈ $19.6T); BEA/BLS for US wage split; 2025 AI revenue and capex are rough estimates (labs + clouds; hyperscaler + neocloud AI capex)'
+};
+
+// ============================================
 // SCENARIOS
 // ============================================
 
