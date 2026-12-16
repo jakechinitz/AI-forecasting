@@ -1,4 +1,4 @@
-import { TOKEN_MIX } from '../data/assumptions.js';
+import { TOKEN_MIX, OPENING_TOKEN_SHARES } from '../data/assumptions.js';
 
 // Compute weights relative to an uncached input token. Cache shares are
 // conditional on input. Generated tokens are a share of all tokens.
@@ -12,9 +12,10 @@ function work({ cachedInput, freshInput, output }, weights) {
   return freshInput + cachedInput * weights.cachedWork + output * weights.generatedWork;
 }
 
-// The opening tokens/kWh rating is for the reference mix. Keep this fixed
-// when editing shares or weights, so changing the mix changes capacity needs.
-const REFERENCE_WORK = Object.entries({ consumer: 0.45, enterprise: 0.35, agentic: 0.20 })
+// The opening tokens/kWh rating is for the reference mix (the opening token
+// shares). Keep this fixed when editing shares or weights, so changing the
+// mix changes capacity needs.
+const REFERENCE_WORK = Object.entries(OPENING_TOKEN_SHARES)
   .reduce((total, [s, share]) => total + work(
     split(share, TOKEN_MIX.cachedInput[s], TOKEN_MIX.generated[s]), TOKEN_MIX
   ), 0);

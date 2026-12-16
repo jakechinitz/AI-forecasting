@@ -212,15 +212,34 @@ export const TOKEN_MIX = {
   cachedWork: 0.05,
   generatedWork: 6
 };
+// Compute per gross token, relative to an uncached input token. Cache shares
+// apply to input only; generated tokens are a share of all tokens.
+export const workPerToken = (cached, generated, mix = TOKEN_MIX) =>
+  (1 - generated) * ((1 - cached) + cached * mix.cachedWork) + generated * mix.generatedWork;
+// Opening split of inference COMPUTE by segment. The growth inputs and the
+// 2026 calibration were set on compute (all tokens cost the same in the
+// earlier engine), so this is the split to preserve. With the token mix above
+// an agentic token needs ~1/5 the work of a consumer token (mostly cached
+// reads), so the same compute split is ~22/25/53 in tokens, in line with
+// OpenRouter (programming >50% of tokens). Splitting TOKENS 45/35/20 instead
+// left agentic at ~5% of inference work and let training take over the fleet.
+const OPENING_WORK_SHARES = { consumer: 0.45, enterprise: 0.35, agentic: 0.20 };
+export const OPENING_TOKEN_SHARES = (() => {
+  const raw = Object.fromEntries(Object.entries(OPENING_WORK_SHARES).map(([s, share]) =>
+    [s, share / workPerToken(TOKEN_MIX.cachedInput[s], TOKEN_MIX.generated[s])]));
+  const total = Object.values(raw).reduce((a, b) => a + b, 0);
+  return Object.fromEntries(Object.entries(raw).map(([s, v]) => [s, v / total]));
+})();
 const WORKLOAD_BASE_DEFAULT = {
   // Mix reflects 2026: coding/agent workloads are now the largest API consumers
   // (OpenRouter: programming >50% of tokens; Anthropic run-rate driven by
   // Claude Code/API), while consumer surfaces (Google 3.2Q tokens/mo incl. AI
-  // Overviews, Gemini app 950M MAU, ChatGPT) remain the largest single block.
+  // Overviews, Gemini app 950M MAU, ChatGPT) remain the largest single block
+  // of compute. Tokens below; compute is 45/35/20 (OPENING_WORK_SHARES).
   inferenceTokensPerMonth: {
-    consumer: OPENING_GROSS_TOKENS * 0.45,
-    enterprise: OPENING_GROSS_TOKENS * 0.35,
-    agentic: OPENING_GROSS_TOKENS * 0.20
+    consumer: OPENING_GROSS_TOKENS * OPENING_TOKEN_SHARES.consumer,
+    enterprise: OPENING_GROSS_TOKENS * OPENING_TOKEN_SHARES.enterprise,
+    agentic: OPENING_GROSS_TOKENS * OPENING_TOKEN_SHARES.agentic
   },
   trainingRunsPerMonth: {
     frontier: 3,          // frontier-class runs completing per month, ex-China labs
