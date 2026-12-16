@@ -1,0 +1,40 @@
+name: Forecast comparison
+
+on:
+  pull_request:
+    paths:
+      - 'src/engine/**'
+      - 'src/data/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - '.github/workflows/forecast-check.yml'
+      - '.github/workflows/monthly-assumptions.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - run: npm ci
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: baseline
+          sparse-checkout: src
+          persist-credentials: false
+      - name: Compare against the base revision
+        run: node scripts/updater/check-forecast.mjs baseline
+      - run: npm test
+        if: success() || failure()
+      - run: node --test tests/updater.test.mjs
+        if: success() || failure()

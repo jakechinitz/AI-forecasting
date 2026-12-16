@@ -277,8 +277,8 @@ const DEMAND_TEMPLATE_YEAR1 = {
   //   Revenue cross-check: Anthropic $9B → $65B run-rate (Dec-25 → Jul-26);
   //     OpenAI ~2x YoY to $40B (Aug-26). With blended $/token falling 30-50%/yr,
   //     revenue growth implies token growth of ~5-7x trailing, decelerating.
-  // Year 1 blended ≈ 7x, as measured (Google 480T → 3.2 quadrillion tokens a
-  // month, May-25 → May-26): consumer slowest, coding/agents fastest.
+  // Google's historical ~7x is a provider comparison. The model's opening
+  // token weights imply ~10.1x gross growth before blending and feedback.
   // Net compute demand = token growth ÷ software efficiency (model + systems);
   // hardware gains apply only to newly installed accelerators (vintage-tracked).
   // Token counts and efficiency are both far above older estimates; their
@@ -345,12 +345,12 @@ const buildDemandBlocks = () => {
   });
 
   // Targeted tweaks (only the values that should change by period)
-  // Blended token growth (Dec/Dec): 2026 ~7x, 2027 ~5x, 2028 ~4x, 2029
-  // ~3.3x, 2030 ~2.8x, decelerating from 50x (2024→25) and 7x (2025→26).
+  // The realized gross growth rate depends on token shares as well as
+  // segment growth, monthly block blending and the demand response.
   // Each year's software efficiency is raised by the same factor as tokens
   // (2.2, 1.77, 1.5, 1.33, 1.2 vs earlier estimates), so net compute demand
   // to 2030 stays where the build-out evidence puts it. The blend runs above
-  // the segment rates because agentic work rises toward ~75% of tokens.
+  // the consumer rate as the share of agentic tokens rises.
   // Better models raise tokens per task (agents, reasoning), so volume keeps
   // compounding even as user growth saturates.
   // Year 2
@@ -464,7 +464,7 @@ export const DEMAND_ASSUMPTIONS_BASE = buildDemandBlocks();
 // Software efficiency ≈ token growth ÷ growth in hardware-adjusted compute
 // (H100-equivalents). Net effective-compute demand (tokens ÷ software gain)
 // grows ~2.1x in Year 1 and ~2x/yr through Year 5.
-// Year 1 uses ~7x gross token growth and ~3.75x software gains. The
+// Year 1 assumes ~3.75x software gains. The
 // workload mix, edge offload and utilization further affect net demand.
 //   (Previous 5.25x total efficiency implied demand falling once token growth
 //   slowed from ~50x to ~4x, which contradicts every hyperscaler being
@@ -1270,7 +1270,7 @@ export const SCENARIOS = {
   base: {
     id: 'base',
     name: 'Base Case',
-    description: 'Measured token growth (~7x in Year 1, decelerating) with matching software efficiency (~3.8x in Year 1); after 2030 demand keeps responding to cheaper compute as in 2027-30 and algorithmic gains stay strong. Training and R&D hold ~half of compute through 2030 and price per unit of compute falls ~10%/yr in 2027-29 while capacity is short (Anthropic S-1). Sourced physical pools that respond to demand within physical limits, and the Excel funding model.',
+    description: 'Segment growth implies roughly 10× gross tokens in Year 1 before feedback. Inference software improves throughput by about 3.8×. After 2030 demand keeps responding to cheaper compute as in 2027-30 and algorithmic gains stay strong. Training and R&D hold ~half of compute through 2030 and price per unit of compute falls ~10%/yr in 2027-29 while capacity is short (Anthropic S-1). Sourced physical pools that respond to demand within physical limits, and the Excel funding model.',
     summary: { demand: 'Base', efficiency: 'Base', supply: 'Base' },
     overrides: {}
   },

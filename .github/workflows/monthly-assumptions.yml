@@ -3,7 +3,12 @@ name: Monthly assumptions update
 on:
   schedule:
     - cron: '0 6 1 * *'
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Review and simulate without committing'
+        type: boolean
+        default: false
 
 concurrency:
   group: monthly-assumptions
@@ -25,22 +30,27 @@ jobs:
           cache: 'npm'
       - name: Install dependencies
         run: npm ci
-      # Applies only allow-listed, bounded changes that pass the model check
-      # (see scripts/update-assumptions.mjs). A rejected update exits non-zero
-      # after writing its log entry, so the commit step still runs.
+      - name: Test monthly review rules
+        run: node --test tests/updater.test.mjs
       - name: Run monthly update
+        id: review
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENAI_MODEL: gpt-4.1
-        run: node scripts/update-assumptions.mjs
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL || 'gpt-5.4-mini' }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+        # Only a controlled rejection (exit 2) may publish a rejection log.
+        run: |
+          node scripts/update-assumptions.mjs || {
+            code=$?
+            if [ "$code" != 2 ]; then exit "$code"; fi
+            echo "rejected=true" >> "$GITHUB_OUTPUT"
+          }
       - name: Build check
-        id: build
-        if: success()
         run: npm run build
       # Commits an applied update (after a clean build) or a rejected update's
       # log entry; never commits overrides that broke the build
       - name: Commit changes
-        if: always() && steps.build.outcome != 'failure' && steps.build.outcome != 'cancelled'
+        if: success() && !inputs.dry_run
         run: |
           if [ -n "$(git status --porcelain src/data/assumptionOverrides.json src/data/nodesOverrides.json)" ]; then
             git config user.name "assumptions-bot"
@@ -51,3 +61,6 @@ jobs:
           else
             echo "No changes to commit"
           fi
+      - name: Flag rejected proposals
+        if: steps.review.outputs.rejected == 'true'
+        run: exit 2
