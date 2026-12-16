@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runSimulation } from '../src/engine/calculations.js';
 import { inferenceWork, mixedRate } from '../src/engine/workload.js';
-import { FLEET_ANCHOR, HOURS_PER_MONTH, SCENARIOS, TOKEN_MIX, OPENING_TOKEN_SHARES, workPerToken } from '../src/data/assumptions.js';
+import { GLOBAL_PARAMS, FLEET_ANCHOR, HOURS_PER_MONTH, SCENARIOS, TOKEN_MIX, OPENING_TOKEN_SHARES, workPerToken } from '../src/data/assumptions.js';
 
 const base = runSimulation();
 function near(a, b) {
@@ -98,4 +98,50 @@ test('opening compute split is 45/35/20 and training stays near half the fleet',
   }
   const capex = y => base.annual.find(r => r.year === y).totalCapex;
   assert.ok(capex(2027) > capex(2026) && capex(2028) > capex(2027), 'capex grows through 2028');
+});
+
+test('annualized supply excludes inventories and released sites count once', () => {
+  const { gates, fleet, nodes } = base;
+  for (let i = 0; i < base.months.length; i++) {
+    const fabs = nodes.gpu_datacenter.capacity[i] + nodes.gpu_inference.capacity[i];
+    near(gates['GPU supply (fab output)'][i], fabs * fleet.kwPerNewAccelerator[i] * 12 / 1e6);
+    const released = fleet.completionsGW[i] + fleet.retiredGW[i];
+    near(gates['DC shells'][i], released * 12);
+    near(fleet.readyShellsGW[i], (fleet.readyShellsGW[i - 1] ?? 0) + released - fleet.deployedGW[i]);
+  }
+  // Optical components per accelerator scale with kW. At constant capacity,
+  // unsold optical inventory must not lift the reported GW per year.
+  const optical = nodes.optical_transceivers;
+  const factor = gates['Optical Transceivers'][0] / optical.capacity[0];
+  optical.capacity.forEach((value, i) => near(gates['Optical Transceivers'][i], factor * value));
+});
+
+test('extending the reporting end date leaves existing plans and spending intact', () => {
+  const years = GLOBAL_PARAMS.horizonYears;
+  try {
+    GLOBAL_PARAMS.horizonYears = years + 5;
+    const longer = runSimulation();
+    assert.equal(longer.months.length, base.months.length + 60);
+    for (const k of ['startsGW', 'completionsGW', 'purchasedGW', 'installedGW', 'requiredGW']) {
+      base.fleet[k].forEach((x, i) => near(x, longer.fleet[k][i]));
+    }
+    base.annual.forEach((row, i) => {
+      for (const k of ['facilityCapex', 'computeCapex', 'totalCapex', 'aiRevenue']) near(row[k], longer.annual[i][k]);
+    });
+  } finally {
+    GLOBAL_PARAMS.horizonYears = years;
+  }
+});
+
+test('construction and equipment spending reconcile even with variable permit delays', () => {
+  for (const permitLagMonths of [0, 6, 15]) {
+    const { annual, fleet } = runSimulation({}, { build: { pipeline: { permitLagMonths } } });
+    for (const row of annual) {
+      near(row.totalCapex, row.computeCapex + row.facilityCapex);
+      assert.ok(row.computeCapex >= 0 && row.facilityCapex >= 0);
+    }
+    for (let i = 1; i < fleet.startsGW.length; i++) {
+      near(fleet.underConstructionGW[i], fleet.underConstructionGW[i - 1] + fleet.startsGW[i] - fleet.completionsGW[i]);
+    }
+  }
 });
