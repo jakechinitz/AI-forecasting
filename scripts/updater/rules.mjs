@@ -22,11 +22,14 @@ const INTENSITY_NODES = new Set(['abf_substrate', 'liquid_cooling', 'osat_test',
 
 export function buildCatalog(model, now = new Date()) {
   const { A, NODES, NODES_BASE } = model;
+  const year = now.getUTCFullYear();
+  const startYear = A.GLOBAL_PARAMS.startYear;
+  const openBlocks = NEAR_BLOCKS.filter((_, i) => startYear + i >= year && startYear + i <= 2030);
   const params = [];
   const add = (p) => { if (num(p.current) !== null) params.push(p); };
 
   // Token and training growth, 2026-2030 blocks
-  for (const b of NEAR_BLOCKS) {
+  for (const b of openBlocks) {
     for (const [grp, segs, max] of [['inferenceGrowth', ['consumer', 'enterprise', 'agentic'], 25], ['trainingGrowth', ['frontier', 'midtier'], 10]]) {
       for (const s of segs) {
         add({
@@ -43,7 +46,7 @@ export function buildCatalog(model, now = new Date()) {
     ['systemsEfficiency', 's_inference', 0, 1], ['systemsEfficiency', 's_training', 0, 1],
     ['hardwareEfficiency', 'h', 0, 1], ['hardwareEfficiency', 'h_memory', 0, 1]
   ];
-  for (const b of NEAR_BLOCKS) {
+  for (const b of openBlocks) {
     for (const [grp, f, min, max] of effFields) {
       add({
         path: `efficiency.${b}.${grp}.${f}`, kind: 'abs', step: 0.1, maxDrift: 0.3, min, max,
@@ -56,29 +59,28 @@ export function buildCatalog(model, now = new Date()) {
   const baseCosts = new Map((A.COST_ASSUMPTIONS_BASE?.inputs || []).map((i) => [i.id, i]));
   for (const input of A.COST_ASSUMPTIONS?.inputs || []) {
     const b = baseCosts.get(input.id) || {};
-    if (num(input.price) !== null && input.price > 0) {
+    if (year <= startYear && num(input.price) !== null && input.price > 0) {
       add({ path: `costs.${input.id}.price`, kind: 'ratio', min: 0, max: Infinity, current: input.price, base: num(b.price), unit: input.unit });
     }
-    for (const blk of NEAR_BLOCKS) {
+    for (const blk of openBlocks) {
       add({ path: `costs.${input.id}.change.${blk}`, kind: 'abs', step: 0.3, maxDrift: 0.8, min: -0.6, max: 3, current: num(input.change?.[blk]), base: num(b.change?.[blk]) });
     }
   }
   // Financing: token price path and utilization for this year and the next four
-  const year = now.getUTCFullYear();
   const fin = A.FINANCING_ASSUMPTIONS || {};
   const finBase = A.FINANCING_ASSUMPTIONS_BASE || {};
-  for (let y = year; y <= year + 4; y++) {
+  for (let y = Math.max(year, startYear); y <= 2030; y++) {
     add({ path: `financing.paths.priceChange.${y}`, kind: 'abs', step: 0.15, maxDrift: 0.3, min: -0.6, max: 0.3, current: num(fin.paths?.priceChange?.[y]), base: num(finBase.paths?.priceChange?.[y]) });
     add({ path: `financing.paths.utilization.${y}`, kind: 'abs', step: 0.1, maxDrift: 0.25, min: 0.3, max: 0.95, current: num(fin.paths?.utilization?.[y]), base: num(finBase.paths?.utilization?.[y]) });
   }
-  add({ path: 'financing.scalars.electricityPricePerKwh', kind: 'ratio', min: 0.03, max: 0.3, current: num(fin.scalars?.electricityPricePerKwh), base: num(finBase.scalars?.electricityPricePerKwh) });
+  if (year <= startYear) add({ path: 'financing.scalars.electricityPricePerKwh', kind: 'ratio', min: 0.03, max: 0.3, current: num(fin.scalars?.electricityPricePerKwh), base: num(finBase.scalars?.electricityPricePerKwh) });
 
   // Supply-chain nodes
   const baseNodes = new Map((NODES_BASE || []).map((n) => [n.id, n]));
   for (const n of NODES || []) {
     if (n.group === 'A') continue; // demand workloads, not supply
     const b = baseNodes.get(n.id) || {};
-    add({ path: `nodes.${n.id}.startingCapacity`, kind: 'ratio', min: 0, max: Infinity, current: num(n.startingCapacity), base: num(b.startingCapacity), unit: n.unit });
+    if (year <= startYear) add({ path: `nodes.${n.id}.startingCapacity`, kind: 'ratio', min: 0, max: Infinity, current: num(n.startingCapacity), base: num(b.startingCapacity), unit: n.unit });
     add({ path: `nodes.${n.id}.maxCapacityUtilization`, kind: 'abs', step: 0.1, maxDrift: 0.25, min: 0.5, max: 1, current: num(n.maxCapacityUtilization), base: num(b.maxCapacityUtilization) });
     add({ path: `nodes.${n.id}.yieldSimpleLoss`, kind: 'abs', step: 0.1, maxDrift: 0.25, min: 0, max: 0.5, current: num(n.yieldSimpleLoss), base: num(b.yieldSimpleLoss) });
     add({ path: `nodes.${n.id}.leadTimeDebottleneck`, kind: 'ratio', min: 1, max: 60, current: num(n.leadTimeDebottleneck), base: num(b.leadTimeDebottleneck) });
@@ -87,23 +89,35 @@ export function buildCatalog(model, now = new Date()) {
       add({ path: `nodes.${n.id}.inputIntensity`, kind: 'ratio', min: 0, max: Infinity, current: num(n.inputIntensity), base: num(b.inputIntensity) });
     }
     if (num(n.startingCapacity) > 0) {
-      params.push({ path: `nodes.${n.id}.committedExpansions`, kind: 'expansions', current: n.committedExpansions || [], base: b.committedExpansions || [], startingCapacity: n.startingCapacity });
+      params.push({ path: `nodes.${n.id}.committedExpansions`, kind: 'expansions', current: n.committedExpansions || [], base: b.committedExpansions || [], unit: n.unit, startingCapacity: n.startingCapacity });
     }
   }
-  return params;
+  return params.filter(p => p.kind === 'expansions' || (p.kind !== 'ratio' || p.current > 0));
 }
 
-const fmt = (x) => (x == null ? '' : Math.abs(x) >= 1000 ? x.toExponential(3) : +x.toFixed(4));
+// Round inward for display without loosening the numeric checks.
+function range(p) {
+  const base = p.base ?? p.current;
+  let low, high;
+  if (p.kind === 'abs') {
+    low = Math.max(p.min, p.current - p.step, base - p.maxDrift);
+    high = Math.min(p.max, p.current + p.step, base + p.maxDrift);
+  } else {
+    const { maxFactor, maxDriftFactor } = STEP[p.kind];
+    const offset = p.kind === 'growth' ? 1 : 0;
+    low = Math.max(p.min, (p.current + offset) / maxFactor - offset,
+      base > 0 || offset ? (base + offset) / maxDriftFactor - offset : p.min);
+    high = Math.min(p.max, (p.current + offset) * maxFactor - offset,
+      base > 0 || offset ? (base + offset) * maxDriftFactor - offset : p.max);
+  }
+  return [Math.ceil(low * 1e8) / 1e8, Math.floor(high * 1e8) / 1e8];
+}
 
-// Compact table for the prompt: path | current | allowed range | max move
+// Include the actual intersection of hard bounds, drift and step limits.
 export function describeCatalog(params) {
   return params.map((p) => {
-    if (p.kind === 'expansions') return `${p.path} | ${JSON.stringify(p.current)} | list of {date:"YYYY-MM", capacityAdd, type}; each add ≤ 2× startingCapacity (${fmt(p.startingCapacity)}); dates from this month to 2035`;
-    const range = `[${fmt(p.min)}, ${p.max === Infinity ? '∞' : fmt(p.max)}]`;
-    const move = p.kind === 'growth' ? '(1+g) ×/÷ 1.25'
-      : p.kind === 'ratio' ? '×/÷ 1.43'
-        : `± ${p.step}`;
-    return `${p.path} | ${fmt(p.current)}${p.unit ? ` (${p.unit})` : ''} | ${range} | ${move}`;
+    if (p.kind === 'expansions') return `${p.path} | ${JSON.stringify(p.current)} | list of {date:"YYYY-MM", capacityAdd, type}; each add ≤ 2× startingCapacity (${p.startingCapacity} ${p.unit}); total ≤ 3×, max 8 entries, preserve past, new dates through 2035`;
+    return `${p.path} | ${p.current}${p.unit ? ` (${p.unit})` : ''} | ${JSON.stringify(range(p))}`;
   }).join('\n');
 }
 
@@ -119,17 +133,22 @@ export function checkChange(param, proposed, now = new Date()) {
     let total = 0;
     const clean = [];
     for (const e of list) {
-      const date = typeof e?.date === 'string' ? e.date.slice(0, 7) : '';
-      const add = num(Number(e?.capacityAdd));
-      if (!/^\d{4}-\d{2}$/.test(date) || date < '2026-01' || date > '2035-12') return { ok: false, reason: `bad date ${e?.date}` };
+      const date = typeof e?.date === 'string' ? e.date : '';
+      const add = num(e?.capacityAdd);
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(date) || date < '2026-01' || date > '2035-12') return { ok: false, reason: `bad date ${e?.date}` };
       if (!(add > 0) || add > 2 * param.startingCapacity) return { ok: false, reason: `capacityAdd ${e?.capacityAdd} outside (0, 2× startingCapacity]` };
       // Past-dated entries may only be kept from the current list, not added
       const existed = (param.current || []).some((c) => c.date === e.date && Number(c.capacityAdd) === add);
       if (date < thisMonth && !existed) return { ok: false, reason: `new expansion dated in the past (${date})` };
+      if (clean.some(c => c.date === date && c.capacityAdd === add)) return { ok: false, reason: 'duplicate expansion' };
       total += add;
       clean.push({ date, capacityAdd: add, type: typeof e?.type === 'string' ? e.type.slice(0, 20) : 'committed' });
     }
     if (total > 3 * param.startingCapacity) return { ok: false, reason: 'total expansions exceed 3× startingCapacity' };
+    const ordered = rows => JSON.stringify(rows.map(e => [e.date, e.capacityAdd, e.type || 'committed']).sort());
+    const past = rows => ordered(rows.filter(e => e.date < thisMonth));
+    if (past(clean) !== past(param.current)) return { ok: false, reason: 'historical expansions must be preserved' };
+    if (ordered(clean) === ordered(param.current)) return { ok: false, reason: 'same as current list' };
     return { ok: true, value: clean };
   }
   const v = num(typeof proposed === 'string' ? Number(proposed) : proposed);

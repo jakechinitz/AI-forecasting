@@ -1,14 +1,23 @@
 {
-  "note": "Pages fetched before each monthly update and passed to the model as context. The model also searches the web. Keep pages that load without a login or JavaScript.",
-  "sources": [
-    "https://ramp.com/data/ai-index",
-    "https://www.silicondata.com/products/forward-curve",
+  "demand": [
     "https://openrouter.ai/rankings",
-    "https://nvidianews.nvidia.com/news/latest",
-    "https://news.skhynix.com/",
-    "https://www.trendforce.com/news/",
-    "https://www.anthropic.com/news",
-    "https://epoch.ai/data/ai-models",
-    "https://semianalysis.com/"
+    "https://ramp.com/data/ai-index",
+    "Alphabet, Microsoft, AWS, Anthropic and OpenAI usage disclosures, filings and service limits"
+  ],
+  "prices": [
+    "https://www.silicondata.com/products/silicon-index",
+    "https://data.ornn.com/markets",
+    "Silicon Data historical forward curves, matched cloud contracts and provider price changes"
+  ],
+  "efficiency": [
+    "MLCommons Inference and Training results, operator production measurements, provider engineering reports, custom ASIC deployments, Epoch AI"
+  ],
+  "supply": [
+    "https://epoch.ai/data/ai-chip-imports-documentation",
+    "NVIDIA, AMD, TSMC, SK hynix, Micron and Samsung releases, TrendForce, utility filings, energized capacity and delivery schedules"
+  ],
+  "finance": [
+    "https://www.sec.gov/edgar/search/",
+    "Cloud and lab financial statements and current guidance, leases, receivables, supplier credit, debt terms and project financing"
   ]
 }
