@@ -1,5 +1,6 @@
 import React, { useMemo, useState, useRef, useCallback, useEffect } from 'react';
 import { ASSUMPTION_SEGMENTS, GLOBAL_PARAMS, TRANSLATION_INTENSITIES, MACRO_ASSUMPTIONS } from '../data/assumptions.js';
+import NumInput from './NumInput.jsx';
 import { buildMacro } from '../engine/macro.js';
 import { ASSUMPTION_UPDATE_LOG } from '../data/nodes.js';
 import { formatNumber } from '../engine/calculations.js';
@@ -28,6 +29,12 @@ const TABLE_DEFS = {
       { path: ['inferenceGrowth', 'agentic'], label: 'Agentic', suffix: '%/yr', help: 'High uncertainty' }
     ]
   },
+  ...Object.fromEntries(['cachedInput', 'generated'].map(key => [key, {
+    category: 'demand',
+    columns: ['consumer', 'enterprise', 'agentic'].map(segment => ({
+      path: [key, segment], label: segment[0].toUpperCase() + segment.slice(1), suffix: '%', isShare: true
+    }))
+  }])),
   'train-demand': {
     category: 'demand',
     columns: [
@@ -60,8 +67,10 @@ const TABLE_DEFS = {
   'hw-eff': {
     category: 'efficiency',
     columns: [
-      { path: ['hardwareEfficiency', 'h'], label: 'Accelerator Perf/$', suffix: '%/yr' },
-      { path: ['hardwareEfficiency', 'h_memory'], label: 'Memory Bandwidth', suffix: '%/yr' },
+      { path: ['hardwareEfficiency', 'h'], label: 'Inference compute', suffix: '%/yr' },
+      { path: ['hardwareEfficiency', 'h_memory'], label: 'Inference memory', suffix: '%/yr' },
+      { path: ['hardwareEfficiency', 'training'], label: 'Training compute', suffix: '%/yr' },
+      { path: ['hardwareEfficiency', 'trainingMemory'], label: 'Training memory', suffix: '%/yr' },
       { path: ['hardwareEfficiency', 'kw_growth'], label: 'kW per Accelerator', suffix: '%/yr', help: 'IT power per new accelerator' }
     ]
   },
@@ -82,9 +91,9 @@ const EFFICIENCY_TABLE_IDS = ['model-eff', 'sys-eff', 'hw-eff'];
 /* Metrics table columns (read-only derived values) */
 const METRICS_COLUMNS = [
   { valueKey: 'inferenceGain', label: 'Inference eff. (x/yr)', format: v => v.toFixed(2) + 'x' },
-  { valueKey: 'inferenceCostReduction', label: 'Inf. cost reduction', format: v => v.toFixed(0) + '%', help: 'Google achieved ~80% in 2024' },
+  { valueKey: 'inferenceCostReduction', label: 'Inf. time saved', format: v => v.toFixed(0) + '%' },
   { valueKey: 'trainingGain', label: 'Training eff. (x/yr)', format: v => v.toFixed(2) + 'x' },
-  { valueKey: 'trainingCostReduction', label: 'Train. cost reduction', format: v => v.toFixed(0) + '%' },
+  { valueKey: 'trainingCostReduction', label: 'Train. time saved', format: v => v.toFixed(0) + '%' },
   { valueKey: 'totalGain', label: 'Total eff. (x/yr)', format: v => v.toFixed(2) + 'x' },
   { valueKey: 'totalOom', label: 'Total OOM/yr', format: v => v.toFixed(2) }
 ];
@@ -97,9 +106,13 @@ const BRAIN_COLUMNS = [
   { valueKey: 'atAsymptote', label: 'Hardware', format: v => v ? 'PAST KNEE' : 'below knee' }
 ];
 
-function AssumptionsTab({ assumptions, onAssumptionChange, onRunSimulation, isSimulating, results }) {
+function AssumptionsTab({ assumptions, onBuildChange, gapOverride, onAssumptionChange, onRunSimulation, isSimulating, results }) {
   const timeBlocks = ASSUMPTION_SEGMENTS;
   const numRows = timeBlocks.length;
+  const dr = assumptions.build.demandResponse;
+  const gap = gapOverride == null ? dr.openingGap : gapOverride - 1;
+  const yearEnd = results?.annual?.[0];
+  const changeResponse = (key, value) => onBuildChange(['demandResponse', key], value);
 
   /*
    * 2D selection model:
@@ -146,7 +159,8 @@ function AssumptionsTab({ assumptions, onAssumptionChange, onRunSimulation, isSi
     if (!col) return;
     const blockKey = timeBlocks[rowIndex]?.key;
     if (!blockKey) return;
-    onAssumptionChange(def.category, blockKey, col.path, rawValue);
+    onAssumptionChange(def.category, blockKey, col.path,
+      col.isShare && rawValue != null ? Math.min(1, Math.max(0, rawValue)) : rawValue);
   }, [timeBlocks, onAssumptionChange]);
 
   /* ── DOM helpers ── */
@@ -367,8 +381,9 @@ function AssumptionsTab({ assumptions, onAssumptionChange, onRunSimulation, isSi
 
       // Inference is memory-bandwidth-bound: H_memory contributes alongside H
       const inferenceFactor = (1 - mInference) / ((1 + sInference) * (1 + h) * (1 + hMem));
-      // One fleet hardware index (H × H_memory) serves all work, training included
-      const trainingFactor = (1 - mTraining) / ((1 + sTraining) * (1 + h) * (1 + hMem));
+      const training = block?.hardwareEfficiency?.training?.value ?? 0;
+      const trainingMemory = block?.hardwareEfficiency?.trainingMemory?.value ?? 0;
+      const trainingFactor = (1 - mTraining) / ((1 + sTraining) * (1 + training) * (1 + trainingMemory));
 
       const inferenceGain = 1 / inferenceFactor;
       const trainingGain = 1 / trainingFactor;
@@ -611,7 +626,7 @@ function AssumptionsTab({ assumptions, onAssumptionChange, onRunSimulation, isSi
                           {disabled ? (
                             <span className="assumptions-metric" style={{ opacity: 0.35, fontSize: '0.8125rem' }}>
                               {numValue !== null && numValue !== undefined && !Number.isNaN(numValue)
-                                ? (numValue * 100).toFixed(0)
+                                ? +(numValue * 100).toFixed(2)
                                 : '—'}
                             </span>
                           ) : (
@@ -624,7 +639,7 @@ function AssumptionsTab({ assumptions, onAssumptionChange, onRunSimulation, isSi
                               value={
                                 numValue === null || numValue === undefined || Number.isNaN(numValue)
                                   ? ''
-                                  : (numValue * 100).toFixed(0)
+                                  : +(numValue * 100).toFixed(2)
                               }
                               onFocus={(e) => e.target.select()}
                               onKeyDown={handleKeyDown}
@@ -635,7 +650,7 @@ function AssumptionsTab({ assumptions, onAssumptionChange, onRunSimulation, isSi
                                 }
                                 const newValue = parseFloat(e.target.value) / 100;
                                 if (!Number.isNaN(newValue)) {
-                                  onAssumptionChange(category, block.key, col.path, newValue);
+                                  setRawValue(tableId, colIdx, rowIdx, newValue);
                                 }
                               }}
                               style={{ width: '56px' }}
@@ -754,8 +769,44 @@ function AssumptionsTab({ assumptions, onAssumptionChange, onRunSimulation, isSi
           </div>
 
           <div className="section">
+            <h4 className="section-title">Opening demand gap</h4>
+            <label>January {GLOBAL_PARAMS.startYear} demand above installed capacity{' '}
+              {gapOverride == null
+                ? <NumInput kind="pct" value={gap} onChange={v => changeResponse('openingGap', Math.max(-0.99, v))} />
+                : <strong>{+(gap * 100).toFixed(2)}</strong>}%
+            </label>
+            <p className="section-description">
+              {gapOverride != null && 'The selected scenario sets this gap. '}
+              {(1 + gap).toFixed(2)}× opening capacity before additions.
+              A negative value means spare capacity. Changing this scales inference and training together.
+            </p>
+            {yearEnd?.installedGW > 0 && <p className="section-description">
+              By December {yearEnd.year} the model requires {yearEnd.requiredGWYearEnd.toFixed(1)} GW
+              against {yearEnd.installedGW.toFixed(1)} GW installed.
+              {' '}{(100 * Math.max(0, 1 - yearEnd.installedGW / yearEnd.requiredGWYearEnd)).toFixed(1)}% of demand goes unmet.
+            </p>}
+          </div>
+          <div className="section">
             <h4 className="section-title">Inference Demand</h4>
             {renderEditableTable('inf-demand')}
+          </div>
+          <div className="section">
+            <h4 className="section-title">Cached share of input tokens</h4>
+            <p className="section-description">
+              These estimates apply to input only. The rest is fresh input. Keep the shares flat if
+              anticipated cache improvements are already in software gains.
+            </p>
+            {renderEditableTable('cachedInput')}
+            <h4 className="section-title">Generated share of all tokens</h4>
+            {renderEditableTable('generated')}
+            <p className="section-description">
+              Work per token relative to fresh input (1×). These are illustrative compute weights.
+            </p>
+            <label>Cache read <NumInput value={dr.cachedWork} step={0.01}
+              onChange={v => changeResponse('cachedWork', Math.min(1, Math.max(0, v)))} />×</label>
+            {'  '}
+            <label>Generation <NumInput value={dr.generatedWork} step={0.1}
+              onChange={v => changeResponse('generatedWork', Math.max(0.01, v))} />×</label>
           </div>
 
           <div className="section">
@@ -1039,6 +1090,10 @@ function AssumptionsTab({ assumptions, onAssumptionChange, onRunSimulation, isSi
 
           <div className="section">
             <h4 className="section-title">Hardware Throughput (Chip Improvements)</h4>
+            <p className="section-description">
+              Compute and memory gains multiply separately for each workload on new accelerators.
+              Both start at parity. Purchase prices are set in Spend by Input.
+            </p>
             {renderEditableTable('hw-eff')}
           </div>
 
@@ -1116,7 +1171,7 @@ function AssumptionsTab({ assumptions, onAssumptionChange, onRunSimulation, isSi
           <div>
             <h4>Inference Accelerators (effective units)</h4>
             <code>
-              EffAccel = DC tokens / (tok/s x 2.6M s x S<sub>t</sub> / M<sub>t</sub>); H<sub>t</sub> x H<sub>mem,t</sub> credited per new vintage
+              Effective accelerators = normalized DC tokens / (opening tokens per kWh × kW × 730 hours × utilization)
             </code>
           </div>
           <div>

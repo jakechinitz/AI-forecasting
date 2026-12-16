@@ -221,6 +221,8 @@ function App() {
       case 'assumptions':
         return (
           <AssumptionsTab
+            onBuildChange={handleBuildChange}
+            gapOverride={SCENARIOS[selectedScenario]?.overrides?.calibration?.targetRatio}
             assumptions={customAssumptions}
             onAssumptionChange={handleAssumptionChange}
             onRunSimulation={runSim}

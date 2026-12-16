@@ -199,17 +199,28 @@ const applyBlockLabel = (block, segmentKey, includeAsOfDate) => {
  * The UI can still display block-specific baselines, but calculations.js
  * should never see missing workloadBase.
  */
+// Re-express the opening workload in gross tokens at the fleet's own rated
+// throughput. Preserve the original balance of inference vs research hours.
+// This is a calibration prior, not an observation of global traffic.
+export const HOURS_PER_MONTH = 8760 / 12;
+// Migration of the old 500T demand index (78M units per accelerator-month):
+// 500T / 78M × 7M tokens/kWh × 1.4 kW × 730 hours × 50% utilization.
+const OPENING_GROSS_TOKENS = 22.92948717948718e15;
+export const TOKEN_MIX = {
+  cachedInput: { consumer: 0.25, enterprise: 0.50, agentic: 0.90 },
+  generated: { consumer: 0.10, enterprise: 0.06, agentic: 0.015 },
+  cachedWork: 0.05,
+  generatedWork: 6
+};
 const WORKLOAD_BASE_DEFAULT = {
-  // Token LEVEL is rescaled by the month-0 calibration (required = targetRatio ×
-  // installed fleet), so only the segment MIX and the growth rates matter here.
   // Mix reflects 2026: coding/agent workloads are now the largest API consumers
   // (OpenRouter: programming >50% of tokens; Anthropic run-rate driven by
   // Claude Code/API), while consumer surfaces (Google 3.2Q tokens/mo incl. AI
   // Overviews, Gemini app 950M MAU, ChatGPT) remain the largest single block.
   inferenceTokensPerMonth: {
-    consumer: 225e12,     // 45%
-    enterprise: 175e12,   // 35%
-    agentic: 100e12       // 20%
+    consumer: OPENING_GROSS_TOKENS * 0.45,
+    enterprise: OPENING_GROSS_TOKENS * 0.35,
+    agentic: OPENING_GROSS_TOKENS * 0.20
   },
   trainingRunsPerMonth: {
     frontier: 3,          // frontier-class runs completing per month, ex-China labs
@@ -221,8 +232,7 @@ const WORKLOAD_BASE_DEFAULT = {
   // internal usage) was $9.7B vs $2.4B cost of revenue in H1-26, i.e. ~3/4 of
   // its compute, up from ~60% in 2025; xAI and Meta are mostly training,
   // Google and Microsoft mostly serving. Calibration scales training and
-  // inference together, so this baseline sets the share directly: ~3.9e9
-  // accelerator-hours/month vs 500T tokens at 30 tok/s ≈ 50% at the start.
+  // inference together. The initial gap is independently adjustable.
   trainingComputePerRun: {
     frontier: 900e6,
     midtier: 4.1e6
@@ -234,6 +244,10 @@ const DEMAND_TEMPLATE_YEAR1 = {
   asOfDate: DEFAULT_AS_OF_DATE,
 
   workloadBase: cloneBlock(WORKLOAD_BASE_DEFAULT),
+  ...Object.fromEntries(['cachedInput', 'generated'].map(key => [
+    key, Object.fromEntries(Object.entries(TOKEN_MIX[key]).map(([segment, value]) =>
+      [segment, { value, confidence: 'low', source: 'Illustrative workload mix' }]))
+  ])),
 
   // Growth rates as annual fractions: 1.00 = 100% = 2x, 2.50 = 250% = 3.5x
   // Evidence (Sept 2026 research):
@@ -411,7 +425,6 @@ const buildDemandBlocks = () => {
   blocks.years16_20.edgeOffload.consumer.value = 0.65;
   blocks.years16_20.edgeOffload.enterprise.value = 0.4;
   blocks.years16_20.edgeOffload.agentic.value = 0.2;
-
   return blocks;
 };
 
@@ -432,9 +445,8 @@ export const DEMAND_ASSUMPTIONS_BASE = buildDemandBlocks();
 // Software efficiency ≈ token growth ÷ growth in hardware-adjusted compute
 // (H100-equivalents). Net effective-compute demand (tokens ÷ software gain)
 // grows ~2.1x in Year 1 and ~2x/yr through Year 5.
-// Year 1 is set so net compute demand growth matches observed evidence:
-//   tokens ~3.6x ÷ software 1.71x ≈ 2.1x effective compute demand, vs ~2.25x/yr
-//   growth in global AI compute (Epoch) with demand still outrunning supply.
+// Year 1 uses ~7x gross token growth and ~3.75x software gains. The
+// workload mix, edge offload and utilization further affect net demand.
 //   (Previous 5.25x total efficiency implied demand falling once token growth
 //   slowed from ~50x to ~4x, which contradicts every hyperscaler being
 //   capacity-constrained through 2026.)
@@ -536,6 +548,13 @@ const buildEfficiencyBlocks = () => {
   blocks.years16_20.hardwareEfficiency.h_memory.value = 0.05;
   blocks.years16_20.hardwareEfficiency.kw_growth.value = 0;
 
+  // Independent rates. Initialize to parity to preserve the prior hardware
+  // path through block blending, including at block boundaries.
+  for (const block of Object.values(blocks)) {
+    const hw = block.hardwareEfficiency;
+    hw.training = { value: hw.h.value, confidence: 'low', source: 'Initial parity with inference' };
+    hw.trainingMemory = { value: hw.h_memory.value, confidence: 'low', source: 'Initial parity with inference' };
+  }
   return blocks;
 };
 
@@ -616,27 +635,8 @@ export const SUPPLY_ASSUMPTIONS = deepMerge(SUPPLY_ASSUMPTIONS_BASE, SUPPLY_OVER
 export const TRANSLATION_INTENSITIES = {
   // Workloads → Accelerators
   compute: {
-    /**
-     * effectiveTokensPerSecPerGpu:
-     * The PRIMARY inference demand primitive. Reflects real-world serving throughput
-     * (memory/bandwidth/KV-cache/latency-SLA constrained), NOT theoretical peak FLOPs.
-     *
-     * Sanity ranges:
-     *   Frontier models, latency-constrained:     ~10-50 tok/s/GPU
-     *   Smaller models, high-batch throughput:     ~50-300 tok/s/GPU
-     *
-     * tokens_per_gpu_month = tok/s/GPU × 2.6e6 s/month
-     *   All segments at 30 tok/s ≈ 78M tokens per month-0 frontier accelerator.
-     *   The month-0 calibration rescales the token LEVEL, so tok/s mainly sets
-     *   the training/inference split.
-     */
-    effectiveTokensPerSecPerGpu: {
-      consumer: { value: 30, confidence: 'medium', source: 'Unified throughput — all inference compute costs the same per token', historicalRange: [20, 80] },
-      enterprise: { value: 30, confidence: 'medium', source: 'Unified throughput — segment differences captured in growth rates', historicalRange: [10, 50] },
-      agentic: { value: 30, confidence: 'medium', source: 'Unified throughput — extra agentic compute rolled into demand growth', historicalRange: [5, 40] }
-    },
+    // Inference uses frontierTokensPerKwhM × kW × hours × utilization.
     gpuUtilization: {
-      // inference utilization is baked into effectiveTokensPerSecPerGpu
       training: 0.85
     }
   },
@@ -894,6 +894,9 @@ const PROCUREMENT = {
  *    adoption); growth is scaled by (served share vs baseline)^feedback.
  */
 const DEMAND_RESPONSE = {
+  openingGap: 0.50,
+  cachedWork: TOKEN_MIX.cachedWork,
+  generatedWork: TOKEN_MIX.generatedWork,
   // Short-run rationing: demand expressed falls with the scarcity premium
   priceElasticity: 0.5,
   // Token demand responds to the price per token relative to its VALUE to the

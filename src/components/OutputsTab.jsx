@@ -43,6 +43,7 @@ const SPEND_GROUP_TITLES = {
 
 function buildSheet(annual, tiers, tierMeta, gates, spend, vintages, macro) {
   const col = (key) => annual.map((r) => r[key]);
+  const tokenRow = (label, key) => ({ label, unit: '10¹⁵ tok', values: col(key).map(v => v / 1e15), f: fmt.num1 });
   const vintageByYear = new Map((vintages || []).map((v) => [v.year, v]));
   const vcol = (key) => annual.map((r) => vintageByYear.get(r.year)?.[key] ?? null);
   const tierCol = (id, key) => (tiers[id] || []).map((r) => r[key]);
@@ -76,8 +77,10 @@ function buildSheet(annual, tiers, tierMeta, gates, spend, vintages, macro) {
       title: 'Demand and build',
       rows: [
         { label: 'Token demand growth (YoY)', unit: '%', values: growth(annual, 'tokenDemandIndex'), f: fmt.pct },
-        { label: 'Training share of required fleet', unit: '%', values: col('trainingShare'), f: fmt.pct },
-        { label: 'Price per token (compute price ÷ software efficiency, Jan-26 = 1)', unit: 'index', values: col('tokenPriceIndex'), f: (v) => (v == null ? '' : v.toPrecision(2)) },
+        { label: 'Year-end demand above installed capacity', unit: '%', values: annual.map(r => r.installedGW ? r.requiredGWYearEnd / r.installedGW - 1 : null), f: fmt.pct1 },
+        { label: 'Year-end share of demand unmet', unit: '%', values: annual.map(r => r.requiredGWYearEnd ? Math.max(0, 1 - r.installedGW / r.requiredGWYearEnd) : 0), f: fmt.pct1 },
+        { label: 'Opening fleet capacity allocated to training', unit: '%', values: col('trainingShare'), f: fmt.pct },
+        { label: 'Fixed-mix price index before scarcity (Jan 2026 = 1)', unit: 'index', values: col('tokenPriceIndex'), f: (v) => (v == null ? '' : v.toPrecision(2)) },
         { label: 'Value per token to users (Jan-26 = 1)', unit: 'index', values: col('valuePerTokenIndex'), f: (v) => (v == null ? '' : v.toPrecision(3)) },
         { label: 'Token demand vs measured-growth inputs (1 = inputs)', unit: 'x', values: col('priceDemandFactor'), f: fmt.num2 },
         { label: 'Required installed GW (year average)', unit: 'GW', values: col('requiredGW'), f: fmt.gw },
@@ -130,16 +133,42 @@ function buildSheet(annual, tiers, tierMeta, gates, spend, vintages, macro) {
       ]
     },
     {
+      title: 'Datacenter inference volume and funding forecast',
+      rows: [
+        tokenRow('Gross DC demand after edge offload', 'dcTokens'),
+        tokenRow('  Fresh input', 'freshInput'),
+        tokenRow('  Cached input', 'cachedInput'),
+        tokenRow('  Generated output', 'output'),
+        tokenRow('Gross tokens served including new capacity', 'servedDcTokens'),
+        tokenRow('Gross sales forecast on opening fleet', 'billedTokens'),
+        tokenRow('  Equivalent volume at opening mix and software', 'billedNormalized'),
+        { label: 'Revenue per million gross tokens', unit: '$/M tok', values: col('grossTokenPrice'), f: v => v.toPrecision(3) },
+        { label: 'Token revenue on opening fleet', unit: '$B', values: col('tokenRevenue'), f: fmt.usd1 }
+      ]
+    },
+    {
+      title: 'New compute and networking equipment at year-end',
+      rows: [
+        { label: 'System cost per accelerator', unit: '$', values: col('systemPerAccelerator'), f: fmt.usd },
+        { label: 'System cost per kW of IT load', unit: '$/kW', values: col('systemPerKw'), f: fmt.usd },
+        { label: '  Change per kW', unit: '%', values: growth(annual, 'systemPerKw'), f: fmt.pct1 },
+        { label: 'Inference throughput vs opening frontier', unit: '×', values: col('inferenceIndex'), f: fmt.num2 },
+        { label: 'Training throughput vs opening frontier', unit: '×', values: col('trainingIndex'), f: fmt.num2 },
+        { label: 'System cost for one opening accelerator’s inference capacity', unit: '$', values: col('systemPerInferenceUnit'), f: fmt.usd2 },
+        { label: 'System cost for one opening accelerator’s training capacity', unit: '$', values: col('systemPerTrainingUnit'), f: fmt.usd2 }
+      ]
+    },
+    {
       title: 'Unit economics per GW',
       rows: [
-        { label: 'Frontier tokens/kWh (new vintage, mid-year)', unit: 'M tok/kWh', values: col('frontierTokPerKwhM'), f: fmt.num1 },
-        { label: 'Blended fleet tokens/kWh (opening)', unit: 'M tok/kWh', values: col('openingFleetTokPerKwhM'), f: fmt.num1 },
+        { label: 'Frontier normalized tokens/kWh (mid-year)', unit: 'M tok/kWh', values: col('frontierTokPerKwhM'), f: fmt.num1 },
+        { label: 'Opening fleet normalized tokens/kWh', unit: 'M tok/kWh', values: col('openingFleetTokPerKwhM'), f: fmt.num1 },
         { label: 'Effective utilization', unit: '%', values: col('util'), f: fmt.pct },
-        { label: 'Base blended price', unit: '$/M tok', values: col('basePrice'), f: fmt.usd2 },
+        { label: 'Base selling price per million normalized tokens', unit: '$/M tok', values: col('basePrice'), f: fmt.usd2 },
         { label: 'Scarcity premium', unit: 'x', values: col('premium'), f: fmt.num2 },
-        { label: 'Effective blended price', unit: '$/M tok', values: col('effPrice'), f: fmt.usd2 },
+        { label: 'Selling price with scarcity per million normalized tokens', unit: '$/M tok', values: col('effPrice'), f: fmt.usd2 },
         { label: "'Jensen math' rev/GW (frontier, 95% util)", unit: '$B/GW', values: col('jensenRevPerGw'), f: fmt.usd1 },
-        { label: 'Share of fleet output sold (1 while demand exceeds capacity)', unit: '%', values: col('outputSoldShare'), f: fmt.pct },
+        { label: 'Share of available inference output sold', unit: '%', values: col('outputSoldShare'), f: fmt.pct },
         { label: 'REALIZED revenue/GW', unit: '$B/GW', values: col('realizedRevPerGw'), f: fmt.usd2, bold: true },
         { label: 'Realized as % of Jensen math', unit: '%', values: col('realizedPctOfJensen'), f: fmt.pct },
         { label: 'Energy cost/GW', unit: '$B/GW', values: col('energyPerGw'), f: fmt.usd2 },
