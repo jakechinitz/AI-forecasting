@@ -44,7 +44,7 @@ const TIER_FIELDS = [
 ];
 
 const PATH_FIELDS = [
-  { key: 'priceChange', label: 'Blended $/M token price change', kind: 'pct' },
+  { key: 'priceChange', label: 'Selling price change per unit of compute', kind: 'pct' },
   { key: 'utilization', label: 'Effective utilization (energized fleet)', kind: 'pct' }
 ];
 
@@ -239,7 +239,7 @@ function FundingTab({ results, financing, onFinancingChange, onResetFinancing })
           <table className="fin-table">
             <tbody>
               <tr>
-                <td>Blended price, base year ($/M tokens)</td>
+                <td>Base selling price ($/M normalized tokens)</td>
                 <td><NumInput value={financing.baseYear.blendedPricePerMTokens} kind="num" step={0.05} onChange={(v) => onFinancingChange(['baseYear', 'blendedPricePerMTokens'], v)} /></td>
               </tr>
               {SCALAR_FIELDS.map((f) => (
@@ -334,8 +334,9 @@ function FundingTab({ results, financing, onFinancingChange, onResetFinancing })
       <div className="card" style={{ marginTop: 'var(--space-lg)' }}>
         <div className="card-header"><h3 className="card-title">Annual paths</h3></div>
         <p className="section-description">
-          2026–2032 match the Excel. Later years extend it: price declines taper to −10%/yr, utilization rises to a 70% cap,
-          and capex per GW rises $1B/yr.
+          Enter positive changes for rising prices. A normalized token represents the work of one token
+          at the opening mix and software efficiency. Utilization applies to physical inference capacity
+          and revenue. The purchase cost of new hardware is set separately in Spend by Input.
         </p>
         <div className="fin-table-scroll">
           <table className="fin-table fin-table--paths">

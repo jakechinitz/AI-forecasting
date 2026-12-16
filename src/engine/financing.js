@@ -87,7 +87,10 @@ export function sanitizeFinancing(fin = {}, defaults = {}) {
     const clean = {};
     Object.entries(isPlainObject(fin.paths?.[name]) ? fin.paths[name] : {}).forEach(([year, v]) => {
       const n = num(v, NaN);
-      if (Number.isFinite(n) && Number.isFinite(Number(year))) clean[year] = n;
+      if (!Number.isFinite(n) || !Number.isFinite(Number(year))) return;
+      if (name === 'utilization') clean[year] = Math.max(0, Math.min(1, n));
+      else if (name === 'priceChange') clean[year] = Math.max(-0.99, n);
+      else clean[year] = n;
     });
     paths[name] = Object.keys(clean).length ? { ...(d.paths?.[name] || {}), ...clean } : { ...(d.paths?.[name] || {}) };
   });
@@ -232,11 +235,18 @@ export function createFinancingModel(rawFin, { startYear: firstModelYear, pue, d
     const effPrice = basePrice * premium;
 
     const inferenceShare = Math.max(0, 1 - ctx.trainingShare);
-    const servedFraction = Math.min(1, Math.max(0, ctx.servedFraction));
+    // The physical engine has already applied utilization, demand limits,
+    // training allocation and software gains to opening-fleet sales.
+    const billedTokens = util > 0 ? ctx.billedTokens : 0;
+    const billedNormalized = util > 0 ? ctx.billedNormalized : 0;
+    const grossTokenPrice = effPrice * safeDiv(billedNormalized, billedTokens);
+    const tokenRevenue = billedNormalized * effPrice / 1e15; // $B
+    const potential = ctx.openingFleetTokPerKwhM * 1e6 * KWH_PER_GW_YEAR * ctx.openingGW * util;
+    const servedFraction = Math.min(1, safeDiv(billedNormalized, potential * inferenceShare));
 
     const theoreticalRevPerGw = ctx.openingFleetTokPerKwhM * 1e6 * KWH_PER_GW_YEAR * effPrice / 1e15;
     const jensenRevPerGw = ctx.frontierTokPerKwhM * 1e6 * KWH_PER_GW_YEAR * effPrice / 1e15 * 0.95;
-    const realizedRevPerGw = theoreticalRevPerGw * util * inferenceShare * servedFraction + scalars.otherRevenuePerGwYr;
+    const realizedRevPerGw = safeDiv(tokenRevenue, ctx.openingGW) + scalars.otherRevenuePerGwYr;
 
     const energyPerGw = KWH_PER_GW_YEAR * pue * (scalars.idlePowerShare + (1 - scalars.idlePowerShare) * util) * electricityPriceIn(year) / 1e9;
     const variablePerGw = realizedRevPerGw * scalars.variableCostPctOfRevenue;
@@ -248,7 +258,7 @@ export function createFinancingModel(rawFin, { startYear: firstModelYear, pue, d
     const ocfPerGw = ebitdaPerGw - taxPerGw;
 
     return {
-      // Share of fleet output sold: 1 while demand exceeds capacity
+      billedTokens, billedNormalized, grossTokenPrice, tokenRevenue,
       util, capexPerGw, computeShare, basePrice, premium, effPrice, inferenceShare, outputSoldShare: servedFraction,
       theoreticalRevPerGw, jensenRevPerGw, realizedRevPerGw,
       realizedPctOfJensen: safeDiv(realizedRevPerGw, jensenRevPerGw),

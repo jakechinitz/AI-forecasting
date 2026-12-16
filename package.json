@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "esbuild tests/compute.test.js --bundle --platform=node --format=esm --outfile=node_modules/.cache/compute.test.mjs && node node_modules/.cache/compute.test.mjs",
     "build": "vite build",
     "preview": "vite preview",
     "deploy": "gh-pages -d dist"

@@ -27,10 +27,11 @@
 
 import { NODES } from '../data/nodes.js';
 import { createFinancingModel, scarcityPremium } from './financing.js';
+import { inferenceWork, mixedRate } from './workload.js';
 import { createCostModel } from './costs.js';
 import {
   GLOBAL_PARAMS,
-  FLEET_ANCHOR,
+  FLEET_ANCHOR, HOURS_PER_MONTH, TOKEN_MIX,
   FINANCING_ASSUMPTIONS,
   FINANCING_ASSUMPTIONS_BASE,
   SHARED_SUPPLY_POOLS,
@@ -52,21 +53,8 @@ import {
 // ============================================
 
 const PHYSICS_DEFAULTS = {
-  // Inference: effective tokens/sec per GPU (unified across all segments).
-  // All inference compute costs the same per token. Any difference in agentic vs consumer
-  // compute intensity is captured in the demand growth rate assumptions, not throughput.
-  // Reflects REAL-WORLD serving throughput (memory/bandwidth/KV-cache/latency-constrained),
-  // NOT theoretical peak FLOPs. Already accounts for utilization, batching overhead, and latency SLAs.
-  //   Frontier-ish models, latency-constrained: ~10-50 tok/s/GPU
-  //   Smaller models / high-batch throughput:    ~50-300 tok/s/GPU
-  effectiveTokensPerSecPerGpu: {
-    consumer: 30,     // unified throughput across all segments
-    enterprise: 30,   // unified throughput across all segments
-    agentic: 30       // unified throughput (extra compute rolled into growth assumptions)
-  },
   // Training: accelerator-hours model (training IS compute-limited, FLOPs matter)
   utilizationTraining: 0.85,
-  secondsPerMonth: 2.6e6,
   hoursPerMonth: 720
 };
 
@@ -377,7 +365,7 @@ function resolveGrowthRate(raw, fallback) {
  *   tokenGrowth / trainingGrowth: multiply each segment's annual growth
  *     MULTIPLE (1 + g) by factor, in the listed blocks (default: all).
  *   softwareEfficiency: scale m_* and s_* annual gains by factor in log terms (all blocks).
- *   hardwareEfficiency: scale h and h_memory annual gains by factor in log terms (all blocks).
+ *   hardwareEfficiency: scale both hardware curves in log terms.
  */
 function scaleBlockValues(blocks, spec, fields, transform) {
   if (!spec || !Number.isFinite(spec.factor)) return blocks;
@@ -411,7 +399,7 @@ function applyScenarioScaling(demand, efficiency, scaling) {
     : Math.max(0, Math.pow(1 + Math.max(r, 0), f) - 1));
   let e = scaleBlockValues(efficiency, scaling.softwareEfficiency,
     [['modelEfficiency', ['m_inference', 'm_training']], ['systemsEfficiency', ['s_inference', 's_training']]], rate);
-  e = scaleBlockValues(e, scaling.hardwareEfficiency, [['hardwareEfficiency', ['h', 'h_memory']]], rate);
+  e = scaleBlockValues(e, scaling.hardwareEfficiency, [['hardwareEfficiency', ['h', 'h_memory', 'training', 'trainingMemory']]], rate);
   return { demand: d, efficiency: e };
 }
 
@@ -578,7 +566,7 @@ function getEfficiencyMultipliers(month, assumptions, cache, warnings, warnedSet
   if (cache[month]) return cache[month];
 
   if (month === 0) {
-    cache[0] = { M_inference: 1, M_training: 1, S_inference: 1, S_training: 1, H: 1, H_memory: 1, KW: 1 };
+    cache[0] = { M_inference: 1, M_training: 1, S_inference: 1, S_training: 1, H: 1, H_memory: 1, H_training: 1, KW: 1 };
     return cache[0];
   }
 
@@ -596,6 +584,8 @@ function getEfficiencyMultipliers(month, assumptions, cache, warnings, warnedSet
 
   const hAnnual = rate((b) => b?.hardwareEfficiency?.h, 0.15);
   const hMemAnnual = rate((b) => b?.hardwareEfficiency?.h_memory, 0.10);
+  const trainAnnual = rate(b => b?.hardwareEfficiency?.training, hAnnual);
+  const trainMemory = rate(b => b?.hardwareEfficiency?.trainingMemory, hMemAnnual);
   const kwAnnual = rate((b) => b?.hardwareEfficiency?.kw_growth, 0);
 
   const decayInf = Math.pow(1 - mInfAnnual, 1 / 12);
@@ -614,6 +604,7 @@ function getEfficiencyMultipliers(month, assumptions, cache, warnings, warnedSet
     S_training: prev.S_training * growSTrn,
     H: prev.H * growH,
     H_memory: prev.H_memory * growHMem,
+    H_training: prev.H_training * Math.pow((1 + trainAnnual) * (1 + trainMemory), 1 / 12),
     // IT power per NEW accelerator relative to the opening fleet's kW/accelerator
     KW: prev.KW * growKW
   };
@@ -636,58 +627,20 @@ function getEfficiencyMultipliers(month, assumptions, cache, warnings, warnedSet
  * Compute required GPUs for month given demand + efficiency, with a persistent demandScale.
  * Returns inference/training components so we can split installed base sensibly.
  */
-function computeRequiredGpus(month, trajectories, demandAssumptions, efficiencyAssumptions, effCache, warnings, warnedSet, demandScale = 1) {
+function computeRequiredGpus(month, trajectories, demandAssumptions, efficiencyAssumptions, effCache, warnings, warnedSet, demandScale, mix, tokensPerMonth) {
 
   const inferenceDemand = calculateInferenceDemand(month, trajectories);
   const trainingDemand = calculateTrainingDemand(month, trajectories);
 
   const computeCfg = TRANSLATION_INTENSITIES?.compute || {};
-  const secondsPerMonth = PHYSICS_DEFAULTS.secondsPerMonth;
 
   const eff = getEfficiencyMultipliers(month, efficiencyAssumptions, effCache, warnings, warnedSet);
 
-  // ==========================================================
-  // INFERENCE: tokens/sec/GPU model
-  //
-  // Real-world inference is memory/bandwidth/KV-cache/latency-SLA constrained,
-  // NOT theoretical-FLOP-limited. Using "effective tokens/sec per GPU" directly
-  // reflects the bottleneck:
-  //   tokens_per_gpu_month = tok/s/GPU × 2.6e6 s/month
-  //   required_gpus = total_tokens / tokens_per_gpu_month
-  //
-  // Efficiency adjustments:
-  //   M_inference decays (less compute/token → more tok/s per GPU)
-  //   S_inference, H grow (system/hardware throughput gains)
-  //   efficiencyGain = (1/M) × S × H  (all > 1 over time)
-  // ==========================================================
-  const tokPerSecCfg = computeCfg.effectiveTokensPerSecPerGpu || {};
-  const consumerTokPerSec = resolveAssumptionValue(
-    tokPerSecCfg.consumer?.value ?? tokPerSecCfg.consumer,
-    PHYSICS_DEFAULTS.effectiveTokensPerSecPerGpu.consumer
-  );
-  const enterpriseTokPerSec = resolveAssumptionValue(
-    tokPerSecCfg.enterprise?.value ?? tokPerSecCfg.enterprise,
-    PHYSICS_DEFAULTS.effectiveTokensPerSecPerGpu.enterprise
-  );
-  const agenticTokPerSec = resolveAssumptionValue(
-    tokPerSecCfg.agentic?.value ?? tokPerSecCfg.agentic,
-    PHYSICS_DEFAULTS.effectiveTokensPerSecPerGpu.agentic
-  );
-
-  // Efficiency gain: M decays (models get cheaper → more tok/s), S and H grow throughput.
-  // H_memory: inference is memory-bandwidth-bound (not compute-bound), so HBM generational
-  // improvements (H_memory) directly increase inference tok/s alongside general H gains.
-  // Soft efficiency ceiling: below 1400× (700 W / 0.5 W), gains are linear. Above the
-  // knee, diminishing returns kick in — improvements continue at a logarithmic pace.
-  //
-  // VINTAGE TRACKING: results are in "effective units" = month-0 frontier
-  // accelerators. Software gains (1/M × S) apply to the whole fleet, so they
-  // reduce required effective units. Hardware gains (H × H_memory) apply only
-  // to accelerators installed after month 0; the engine credits each new GPU
-  // with its install-month hardware index, so old vintages keep old throughput.
-  // The soft efficiency cap applies to hardware throughput per watt only.
+  // Physical work is denominated in opening-frontier accelerator months.
+  // Software applies fleet-wide. Hardware is fixed at purchase, even in inventory.
   const kwIdx = Math.max(eff.KW, EPSILON);
   const hwIndex = softEfficiencyCap((eff.H * eff.H_memory) / kwIdx, MAX_EFFICIENCY_GAIN) * kwIdx;
+  const trainingIndex = softEfficiencyCap(eff.H_training / kwIdx, MAX_EFFICIENCY_GAIN) * kwIdx;
   const efficiencyGain = (1 / Math.max(eff.M_inference, EPSILON)) * eff.S_inference;
 
   // Per-segment GPU demand (with demandScale applied to token volumes)
@@ -715,29 +668,18 @@ function computeRequiredGpus(month, trajectories, demandAssumptions, efficiencyA
   const edgeEnterprise = edgeEnterpriseRaw * edgeScale;
   const edgeAgentic = edgeAgenticRaw * edgeScale;
 
-  // Datacenter tokens = total tokens × (1 - edge share)
-  const consumerTokens = consumerTokensTotal * (1 - edgeConsumer);
-  const enterpriseTokens = enterpriseTokensTotal * (1 - edgeEnterprise);
-  const agenticTokens = agenticTokensTotal * (1 - edgeAgentic);
-
   // Track offloaded tokens for reporting
   const edgeTokensTotal = (consumerTokensTotal * edgeConsumer)
     + (enterpriseTokensTotal * edgeEnterprise)
     + (agenticTokensTotal * edgeAgentic);
 
-  const consumerGpus = consumerTokens / Math.max(consumerTokPerSec * secondsPerMonth * efficiencyGain, EPSILON);
-  const enterpriseGpus = enterpriseTokens / Math.max(enterpriseTokPerSec * secondsPerMonth * efficiencyGain, EPSILON);
-  const agenticGpus = agenticTokens / Math.max(agenticTokPerSec * secondsPerMonth * efficiencyGain, EPSILON);
-
-  const requiredInference = consumerGpus + enterpriseGpus + agenticGpus;
-
-  // Edge work in the same datacenter-equivalent effective units. It does not
-  // need datacenter capacity, but it draws on shared silicon supply (wafers,
-  // DRAM) and uses energy.
-  const requiredEdge =
-    (consumerTokensTotal * edgeConsumer) / Math.max(consumerTokPerSec * secondsPerMonth * efficiencyGain, EPSILON)
-    + (enterpriseTokensTotal * edgeEnterprise) / Math.max(enterpriseTokPerSec * secondsPerMonth * efficiencyGain, EPSILON)
-    + (agenticTokensTotal * edgeAgentic) / Math.max(agenticTokPerSec * secondsPerMonth * efficiencyGain, EPSILON);
+  const tokens = inferenceWork(
+    { consumer: consumerTokensTotal, enterprise: enterpriseTokensTotal, agentic: agenticTokensTotal },
+    { consumer: edgeConsumer, enterprise: edgeEnterprise, agentic: edgeAgentic },
+    mix, efficiencyGain
+  );
+  const requiredInference = tokens.normalized / tokensPerMonth;
+  const requiredEdge = tokens.edgeNormalized / tokensPerMonth;
 
   // ==========================================================
   // TRAINING: accelerator-hours model (training IS compute-limited)
@@ -752,19 +694,20 @@ function computeRequiredGpus(month, trajectories, demandAssumptions, efficiencyA
   const hoursPerMonth = PHYSICS_DEFAULTS.hoursPerMonth;
 
   const totalTrainingHours = (frontierRuns * hoursFrontier) + (midtierRuns * hoursMidtier);
-  // Hardware is credited through the vintage-tracked fleet (one fleet index,
-  // H × H_memory, for all work, capped per watt above). Only the software
-  // part reduces required effective units.
+  // Only software reduces the hours required on a fixed vintage.
   const trainingSoftwareGain = eff.S_training / Math.max(eff.M_training, EPSILON);
   const requiredTraining = totalTrainingHours / (hoursPerMonth * utilTrn * trainingSoftwareGain);
-
+  const dcInfShare = clamp(demandValueAt(month, demandAssumptions, b => numOr(b?.allocation?.dcInferenceShare, 0.60)), 0, 1);
+  const dcWork = requiredTraining + requiredInference * dcInfShare;
   return {
     // All in effective units (month-0 frontier accelerators)
     requiredTotal: requiredInference + requiredTraining,
     requiredInference,
     requiredTraining,
     requiredEdge,
-    hwIndex,
+    tokens, trainingIndex, hwIndex, dcInfShare,
+    dcTrainingShare: dcWork > EPSILON ? requiredTraining / dcWork : 0,
+    frontierUnits: requiredInference / hwIndex + requiredTraining / trainingIndex,
     kwIndex: eff.KW,
     inferenceDemand,
     trainingDemand,
@@ -1056,7 +999,31 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
 
   // Split the opening fleet between the datacenter and inference pools in the
   // same proportion as month-0 requirements (training + DC share of inference).
-  const raw0 = computeRequiredGpus(0, demandTrajectories, demandAssumptions, efficiencyAssumptions, effCache, results.warnings, warnedSet, 1);
+  // --- financing layer (port of the Excel funding model) ---
+  const pue = resolveAssumptionValue(TRANSLATION_INTENSITIES?.serverToInfra?.pue?.value, 1.3);
+  const financing = createFinancingModel(financingAssumptions, {
+    startYear: GLOBAL_PARAMS.startYear,
+    pue,
+    openingVintages: FLEET_ANCHOR.vintages || [],
+    defaults: FINANCING_ASSUMPTIONS_BASE
+  });
+  const response = buildAssumptions.demandResponse || {};
+  const mix = Array.from({ length: months }, (_, month) => {
+    const shares = key => Object.fromEntries(Object.entries(TOKEN_MIX[key]).map(([s, fallback]) =>
+      [s, clamp(demandValueAt(month, demandAssumptions, b => numOr(b?.[key]?.[s], fallback)), 0, 1)]));
+    return {
+      cachedInput: shares('cachedInput'), generated: shares('generated'),
+      cachedWork: clamp(numOr(response.cachedWork, TOKEN_MIX.cachedWork), 0, 1),
+      generatedWork: Math.max(0.01, numOr(response.generatedWork, TOKEN_MIX.generatedWork))
+    };
+  });
+  const requirements = (month, scale) => {
+    const util = financing.pathValue('utilization', calendarYearOf(month));
+    const tokensPerMonth = frontierTok0 * 1e6 * kw0 * HOURS_PER_MONTH * Math.max(util, EPSILON);
+    return computeRequiredGpus(month, demandTrajectories, demandAssumptions, efficiencyAssumptions,
+      effCache, results.warnings, warnedSet, scale, mix[month], tokensPerMonth);
+  };
+  const raw0 = requirements(0, 1);
   const dcInfShare0 = resolveGrowthRate(getDemandBlockForMonth(0, demandAssumptions)?.allocation?.dcInferenceShare, 0.60);
   const dcShare0 = raw0.requiredTotal > EPSILON
     ? (raw0.requiredTraining + raw0.requiredInference * dcInfShare0) / raw0.requiredTotal
@@ -1090,6 +1057,8 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
           cohorts.push({
             month: (v.year - GLOBAL_PARAMS.startYear) * 12 + k,
             phys: physPerMonth,
+            infRate: v.tokensPerKwhM / frontierTok0,
+            trainRate: v.tokensPerKwhM / frontierTok0,
             eff: physPerMonth * (v.tokensPerKwhM / frontierTok0),
             kw: physPerMonth * kw0
           });
@@ -1136,11 +1105,13 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     // 2026. A ratio near 1.15 (the Excel's implied 2026 level) would make
     // 2026 demand-bound at ~12 GW, contradicting that evidence.
     // Scenarios can deepen or ease the opening shortage with this ratio.
-    targetRatio: scenarioOverrides?.calibration?.targetRatio ?? DEFAULT_CALIBRATION_RATIO,
-    minScale: scenarioOverrides?.calibration?.minScale ?? 0.02,
+    targetRatio: scenarioOverrides?.calibration?.targetRatio ??
+      Math.max(0.01, 1 + numOr(response.openingGap, DEFAULT_CALIBRATION_RATIO - 1)),
+    minScale: scenarioOverrides?.calibration?.minScale ?? 0,
     maxScale: scenarioOverrides?.calibration?.maxScale ?? 50
   };
 
+  results.openingGap = calibrationCfg.targetRatio - 1;
   let demandScale = scenarioOverrides?.calibration?.demandScale ?? null;
 
   // Helper: compound organic growth for a node, scaled by demand pressure (tightness).
@@ -1219,14 +1190,6 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     runningSupplyMult[nodeId] *= Math.pow(1 + cappedRate * utilizationFactor, 1 / 12);
   };
 
-  // --- financing layer (port of the Excel funding model) ---
-  const pue = resolveAssumptionValue(TRANSLATION_INTENSITIES?.serverToInfra?.pue?.value, 1.3);
-  const financing = createFinancingModel(financingAssumptions, {
-    startYear: GLOBAL_PARAMS.startYear,
-    pue,
-    openingVintages: FLEET_ANCHOR.vintages || [],
-    defaults: FINANCING_ASSUMPTIONS_BASE
-  });
   // Same (sanitized) compute life drives retirements and depreciation
   const computeLifeMonths = Math.round(financing.scalars.computeLifeYears * 12);
   const startMonthIndex = (GLOBAL_PARAMS.startMonth || 1) - 1;
@@ -1350,14 +1313,14 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     const gw = Math.max(0, numOr(procCfg.openingStrandedGW, 0));
     if (gw > 0) {
       const phys = (gw * 1e6) / kw0;
-      strandedCohorts.push({ month: -1, phys, eff: phys, kw: phys * kw0 });
+      strandedCohorts.push({ month: -1, phys, infRate: 1, trainRate: 1, eff: phys, kw: phys * kw0 });
     }
   }
   const strandedTotals = () => strandedCohorts.reduce((a, c) => ({ phys: a.phys + c.phys, eff: a.eff + c.eff, kw: a.kw + c.kw }), { phys: 0, eff: 0, kw: 0 });
 
   // Demand response state
   let latentFactor = 1;
-  const baselineServed = 1 / Math.max(calibrationCfg.targetRatio, 1e-6);
+  const baselineServed = 1 / Math.max(calibrationCfg.targetRatio, 1);
   const premium0 = scarcityPremium(financing.scalars, Math.max(0, calibrationCfg.targetRatio - 1));
   let premiumNow = premium0;
   const scarcityWindow = [];
@@ -1366,7 +1329,8 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     installedGW: [], requiredGW: [], deployedGW: [], retiredGW: [],
     binding: [], procurementBinding: [], installedAccelerators: [],
     fleetTokPerKwhM: [], frontierTokPerKwhM: [], kwPerNewAccelerator: [], wattsPerBrainEquiv: [], hardwarePastKnee: [],
-    trainingShare: [],
+    trainingShare: [], frontierTrainingIndex: [], frontierInferenceIndex: [],
+    freshInput: [], cachedInput: [], output: [], normalizedTokens: [], dcTokens: [],
     // Build pipeline and procurement
     purchasedGW: [], strandedGW: [], readyShellsGW: [], underConstructionGW: [],
     completionsGW: [], startsGW: [], scheduledGW: [], fundingRatio: [], startsBinding: [],
@@ -1480,7 +1444,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     const rationing = Math.pow(premiumNow / premium0, -priceElasticity);
     const scaleUsed = ((demandScale === null || demandScale === undefined) ? 1 : demandScale) * latentFactor * rationing;
 
-    const req = computeRequiredGpus(month, demandTrajectories, demandAssumptions, efficiencyAssumptions, effCache, results.warnings, warnedSet, scaleUsed);
+    const req = requirements(month, scaleUsed);
 
     // Forward-looking demand ratio for capacity planning, over each node's lead
     // time. Required compute is in effective units, but components are sized
@@ -1496,9 +1460,9 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
         demandForecastCache[key] = 1;
         return 1;
       }
-      const futureReq = computeRequiredGpus(futureMonth, demandTrajectories, demandAssumptions, efficiencyAssumptions, effCache, results.warnings, warnedSet, scaleUsed);
-      const physNow = req.requiredTotal / Math.max(req.hwIndex, EPSILON);
-      const physFuture = futureReq.requiredTotal / Math.max(futureReq.hwIndex, EPSILON);
+      const futureReq = requirements(futureMonth, scaleUsed);
+      const physNow = req.frontierUnits;
+      const physFuture = futureReq.frontierUnits;
       const kwRatio = perKwBasis ? (futureReq.kwIndex || 1) / (req.kwIndex || 1) : 1;
       // Allow ratios below 1 so capacity planning can see demand decline —
       // flooring at 1 made contraction invisible to every expansion decision.
@@ -1508,7 +1472,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     };
 
     // Allocation: training => DC; inference split by configurable share
-    const dcInfShare = demandValueAt(month, demandAssumptions, (b) => resolveGrowthRate(b?.allocation?.dcInferenceShare, 0.60));
+    const dcInfShare = req.dcInfShare;
     const requiredDcBase = req.requiredTraining + (req.requiredInference * dcInfShare);
     const requiredInfBase = req.requiredInference * (1 - dcInfShare);
 
@@ -1524,11 +1488,11 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
       r.unmetDemand.push(null); r.potential.push(null);
     };
 
-    pushWorkload('training_frontier', req.trainingDemand.frontier || 0);
-    pushWorkload('training_midtier', req.trainingDemand.midtier || 0);
-    pushWorkload('inference_consumer', req.inferenceDemand.consumer || 0);
-    pushWorkload('inference_enterprise', req.inferenceDemand.enterprise || 0);
-    pushWorkload('inference_agentic', req.inferenceDemand.agentic || 0);
+    pushWorkload('training_frontier', (req.trainingDemand.frontier || 0) * scaleUsed);
+    pushWorkload('training_midtier', (req.trainingDemand.midtier || 0) * scaleUsed);
+    pushWorkload('inference_consumer', (req.inferenceDemand.consumer || 0) * scaleUsed);
+    pushWorkload('inference_enterprise', (req.inferenceDemand.enterprise || 0) * scaleUsed);
+    pushWorkload('inference_agentic', (req.inferenceDemand.agentic || 0) * scaleUsed);
 
     // =======================================================
     // STEP 0: RETIREMENTS AND THE ENERGIZATION PLAN
@@ -1537,7 +1501,16 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     const infState = nodeState['gpu_inference'];
 
     // Vintage indices for accelerators bought this month
-    const hwIdx = Math.max(req.hwIndex || 1, EPSILON);
+    // DC cohorts divide time between training and inference. The dedicated
+    // inference pool uses only its inference rate. Revalue each vintage at
+    // the current workload mix before retirement or planning.
+    const dcRate = (c, r) => mixedRate(c.infRate, c.trainRate, r.dcTrainingShare);
+    const openingDc = gpuState.cohorts.slice(gpuState.cohortHead);
+    gpuState.installedEff = 0;
+    for (const c of openingDc) {
+      c.eff = c.phys * dcRate(c, req);
+      gpuState.installedEff += c.eff;
+    }
     const kwNew = kw0 * (req.kwIndex || 1);
 
     // Per-month intensities: power/infrastructure needs scale with IT kW per
@@ -1603,20 +1576,35 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     const planEffDc = planEffFor(requiredDcBase, gpuState.installedEff, dcEffRetire);
     const planEffInf = planEffFor(requiredInfBase, infState.installedEff, infEffRetire);
     const planEff = planEffDc + planEffInf;
+    const planDcShare = planEff > EPSILON ? planEffDc / planEff : 0.7;
+    // Allocate the same fraction of delivered work, not the same physical
+    // fraction, from each vintage drawn out of the purchase queue.
+    const deliveryRate = c => mixedRate(c.infRate, c.trainRate, planDcShare * req.dcTrainingShare);
+    const hwIdx = deliveryRate({ infRate: req.hwIndex, trainRate: req.trainingIndex });
+    for (const c of strandedCohorts) c.eff = c.phys * deliveryRate(c);
 
     // Financing: open the calendar year (fundable capex computed on opening balances)
     if (monthOfYear === 0 || month === 0) {
       const totalEff = gpuState.installedEff + infState.installedEff;
       const totalKW = gpuState.installedKW + infState.installedKW;
-      let trainSum = 0, reqSum = 0;
+      const openingInf = openingDc.reduce((n, c) => n + c.phys * c.infRate, infState.installedEff);
+      let billedTokens = 0, billedNormalized = 0, inferenceCapacitySum = 0;
       const yearLen = Math.min(12, months - month);
+      // Funding is set on January stock and demand information. Forecast
+      // monthly billable volume using that stock, excluding edge and training.
       for (let m = month; m < month + yearLen; m++) {
-        const r = computeRequiredGpus(m, demandTrajectories, demandAssumptions, efficiencyAssumptions, effCache, results.warnings, warnedSet, scaleUsed);
-        trainSum += r.requiredTotal > EPSILON ? r.requiredTraining / r.requiredTotal : 0;
-        reqSum += r.requiredTotal;
+        const r = requirements(m, scaleUsed);
+        const available = openingDc.reduce((n, c) => n + c.phys * dcRate(c, r), infState.installedEff);
+        // Convert mixed throughput back to inference-only equivalents.
+        // When the rates differ the training fraction of work differs
+        // from the fraction of accelerator time spent training.
+        const forInference = Math.min(openingInf, available * r.requiredInference / Math.max(r.requiredTotal, EPSILON));
+        inferenceCapacitySum += forInference;
+        const served = Math.min(1, forInference / Math.max(r.requiredInference, EPSILON));
+        billedTokens += r.tokens.gross * served;
+        billedNormalized += r.tokens.normalized * served;
       }
       const midEff = getEfficiencyMultipliers(Math.min(month + 6, months - 1), efficiencyAssumptions, effCache, results.warnings, warnedSet);
-      const reqAvg = reqSum / Math.max(yearLen, 1);
       // New-build capex per GW IT at this month's prices (cost model)
       const chipBill = costs.chipBill(month, kwNew, monthIntensity, priceIndexOf);
       const facBill = costs.facilityBill(month, facilityCtx(lastGridShare, kwNew), priceIndexOf);
@@ -1624,10 +1612,10 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
       const facilityPerGw = (facBill.total * pue) / 1e6;        // $B per GW IT
       financing.startYear(calendarYear, {
         openingGW: totalKW / 1e6,
-        openingFleetTokPerKwhM: totalKW > EPSILON ? frontierTok0 * kw0 * totalEff / totalKW : frontierTok0,
+        openingFleetTokPerKwhM: totalKW > EPSILON ? frontierTok0 * kw0 * openingInf / totalKW : frontierTok0,
+        billedTokens, billedNormalized,
         frontierTokPerKwhM: frontierTok0 * (midEff.H * midEff.H_memory) / Math.max(midEff.KW, EPSILON),
-        trainingShare: trainSum / Math.max(yearLen, 1),
-        servedFraction: totalEff > EPSILON ? reqAvg / totalEff : 1,
+        trainingShare: 1 - inferenceCapacitySum / Math.max(yearLen * openingInf, EPSILON),
         priorScarcityRatio: totalEff > EPSILON ? Math.max(0, req.requiredTotal - totalEff) / totalEff : 0,
         premium: premiumNow,
         capexPerGw: chipPerGw + facilityPerGw,
@@ -1640,6 +1628,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
       if (Number.isFinite(fundableNowB)) lastYearFundable = fundableNowB;
       yearAccum = {
         requiredGWSum: 0, months: 0, tokens: 0, edgeEquivGW: 0, edgePowerGW: 0, dcPowerGW: 0, edgeShare: 0,
+        cachedInput: 0, freshInput: 0, output: 0, dcTokens: 0, servedDcTokens: 0,
         completionsGW: 0, startsGW: 0, desiredSpend: 0, actualSpend: 0, servedSum: 0, electricity: 0
       };
     }
@@ -1735,7 +1724,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     if (edgeInstalledEff === null) edgeInstalledEff = req.requiredEdge || 0;
     const edgeRetireEff = edgeInstalledEff / edgeLifeMonths;
     const edgeNeedEff = Math.max(0, edgeRetireEff + ((req.requiredEdge || 0) - edgeInstalledEff) / CATCHUP_MONTHS);
-    const edgeUnits = edgeNeedEff / hwIdx; // physical datacenter-equivalent units at this month's hardware
+    const edgeUnits = edgeNeedEff / req.hwIndex; // physical datacenter-equivalent units at this month's hardware
     const edgeDemand = {};
     let edgeServedFrac = 1;
     for (const [id, x] of Object.entries(EDGE_SHARED_NODES)) {
@@ -1777,15 +1766,18 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
       const horizonTrue = month + Tc + Math.round(slipMean * (1 - onTimeShareAt(month + Tc)));
       const horizon = Math.min(horizonTrue, months - 1);
       const neededMWAt = (h) => {
-        const fut = computeRequiredGpus(h, demandTrajectories, demandAssumptions, efficiencyAssumptions, effCache, results.warnings, warnedSet, scaleUsed);
+        const fut = requirements(h, scaleUsed);
         let remainKW = 0, remainEff = 0;
         for (const pool of [gpuState, infState]) {
           for (let i = pool.cohortHead; i < pool.cohorts.length; i++) {
             const c = pool.cohorts[i];
-            if (c.month + computeLifeMonths > h) { remainKW += c.kw; remainEff += c.eff; }
+            if (c.month + computeLifeMonths > h) {
+              remainKW += c.kw;
+              remainEff += c.phys * (pool === gpuState ? dcRate(c, fut) : c.infRate);
+            }
           }
         }
-        const kwPerEffFuture = (kw0 * (fut.kwIndex || 1)) / Math.max(fut.hwIndex || 1, EPSILON);
+        const kwPerEffFuture = kw0 * fut.kwIndex * fut.frontierUnits / Math.max(fut.requiredTotal, EPSILON);
         const demandMW = ((remainKW + Math.max(0, fut.requiredTotal - remainEff) * kwPerEffFuture) * pue) / 1000;
         // Builders never plan more shells than can be filled and energized:
         // the fleet still running at h, plus the lesser of the chips
@@ -1962,7 +1954,10 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     else if (chipLimit < Math.min(desiredUnits, gpuAvailable) - 1e-9) procurementBinding = `Components: ${chipLimitNode}`;
     else if (gpuAvailable < desiredUnits - 1e-9) procurementBinding = 'GPU supply';
 
-    if (purchases > EPSILON) strandedCohorts.push({ month, phys: purchases, eff: purchases * hwIdx, kw: purchases * kwNew });
+    if (purchases > EPSILON) strandedCohorts.push({
+      month, phys: purchases, eff: purchases * hwIdx, kw: purchases * kwNew,
+      infRate: req.hwIndex, trainRate: req.trainingIndex
+    });
     costs.book(month, chipBillNow, purchases, 'perUnit', 'qtyPerUnit');
     const chipSpend = purchases * chipBillNow.total;
     chipSpendHistory.push(chipSpend);
@@ -2050,11 +2045,22 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     const stockBefore = strandedTotals();
     let effNeed = planEff;
     let kwRoom = Math.max(0, kwLimit);
-    const energized = { phys: 0, eff: 0, kw: 0 };
+    const energized = { phys: 0, eff: 0, kw: 0, dcPhys: 0, dcKW: 0 };
     while (strandedCohorts.length && effNeed > EPSILON && kwRoom > EPSILON) {
       const c = strandedCohorts[0];
       const f = Math.min(1, effNeed / Math.max(c.eff, EPSILON), kwRoom / Math.max(c.kw, EPSILON));
       energized.phys += c.phys * f; energized.eff += c.eff * f; energized.kw += c.kw * f;
+      const fractionDc = clamp(planDcShare * deliveryRate(c) / dcRate(c, req), 0, 1);
+      energized.dcPhys += c.phys * f * fractionDc;
+      energized.dcKW += c.kw * f * fractionDc;
+      const install = (pool, fraction, rate) => {
+        if (fraction <= 0) return;
+        const phys = c.phys * f * fraction;
+        pool.cohorts.push({ month, phys, eff: phys * rate, kw: c.kw * f * fraction,
+          infRate: c.infRate, trainRate: c.trainRate });
+      };
+      install(gpuState, fractionDc, dcRate(c, req));
+      install(infState, 1 - fractionDc, c.infRate);
       effNeed -= c.eff * f; kwRoom -= c.kw * f;
       if (f >= 1 - 1e-12) strandedCohorts.shift();
       else { c.phys *= (1 - f); c.eff *= (1 - f); c.kw *= (1 - f); }
@@ -2070,17 +2076,14 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     const deferredByFundingGW = ((physicalUnits - purchases) * kwNew) / 1e6;
 
     // Book energized chips into the fleet pools (life starts at energization)
-    const shareDc = planEff > EPSILON ? planEffDc / planEff : 0.7;
-    const actualDcPhys = energized.phys * shareDc;
-    const actualInfPhys = energized.phys * (1 - shareDc);
+    const actualDcPhys = energized.dcPhys;
+    const actualInfPhys = Math.max(0, energized.phys - actualDcPhys);
     gpuState.installedBase = Math.max(0, gpuState.installedBase + actualDcPhys - dcRet.phys);
     infState.installedBase = Math.max(0, infState.installedBase + actualInfPhys - infRet.phys);
-    gpuState.installedEff = Math.max(0, gpuState.installedEff + energized.eff * shareDc - dcEffRetire);
-    infState.installedEff = Math.max(0, infState.installedEff + energized.eff * (1 - shareDc) - infEffRetire);
-    gpuState.installedKW = Math.max(0, gpuState.installedKW + energized.kw * shareDc - dcRet.kw);
-    infState.installedKW = Math.max(0, infState.installedKW + energized.kw * (1 - shareDc) - infRet.kw);
-    if (actualDcPhys > 0) gpuState.cohorts.push({ month, phys: actualDcPhys, eff: energized.eff * shareDc, kw: energized.kw * shareDc });
-    if (actualInfPhys > 0) infState.cohorts.push({ month, phys: actualInfPhys, eff: energized.eff * (1 - shareDc), kw: energized.kw * (1 - shareDc) });
+    gpuState.installedEff = Math.max(0, gpuState.installedEff + energized.eff * planDcShare - dcEffRetire);
+    infState.installedEff = Math.max(0, infState.installedEff + energized.eff * (1 - planDcShare) - infEffRetire);
+    gpuState.installedKW = Math.max(0, gpuState.installedKW + energized.dcKW - dcRet.kw);
+    infState.installedKW = Math.max(0, infState.installedKW + energized.kw - energized.dcKW - infRet.kw);
 
     // Unserved demand after energization (accelerators at this month's hardware)
     const installedEffAfter = gpuState.installedEff + infState.installedEff;
@@ -2127,7 +2130,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     const gpuIsShort = gpuTightness > 1.05;
     const gpuIsGlut = gpuTightness < glutThresholds.soft && !gpuUnmet;
     const gpuIsHardGlut = gpuTightness < glutThresholds.hard && !gpuUnmet;
-    const purchaseShareDc = shareDc;
+    const purchaseShareDc = clamp(planDcShare * hwIdx / mixedRate(req.hwIndex, req.trainingIndex, req.dcTrainingShare), 0, 1);
 
     const storeGpu = (isDc) => {
       const nodeId = isDc ? 'gpu_datacenter' : 'gpu_inference';
@@ -2148,7 +2151,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
       const pool = isDc ? gpuState : infState;
       const physPerEff = pool.installedEff > EPSILON ? pool.installedBase / pool.installedEff : 1 / hwIdx;
       res.requiredBase.push((isDc ? requiredDcBase : requiredInfBase) * physPerEff);
-      res.consumption.push(energized.phys * share);
+      res.consumption.push(isDc ? actualDcPhys : actualInfPhys);
       res.gpuDelivered.push(isDc ? actualDcPhys : actualInfPhys);
       res.idleGpus.push(strandedTotals().phys * share);
       res.tightness.push(gpuTightness);
@@ -2393,7 +2396,9 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     results.fleet.binding.push(binding);
     results.fleet.procurementBinding.push(procurementBinding);
     results.fleet.installedAccelerators.push(fleetPhys);
-    const fleetTokNow = fleetKW > EPSILON ? frontierTok0 * kw0 * fleetEff / fleetKW : frontierTok0;
+    const inferenceEff = gpuState.cohorts.slice(gpuState.cohortHead)
+      .reduce((n, c) => n + c.phys * c.infRate, infState.installedEff);
+    const fleetTokNow = fleetKW > EPSILON ? frontierTok0 * kw0 * inferenceEff / fleetKW : frontierTok0;
     results.fleet.fleetTokPerKwhM.push(fleetTokNow);
     {
       // Facility watts per brain-equivalent of cognitive work, fleet average:
@@ -2405,11 +2410,16 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
       const e = getEfficiencyMultipliers(month, efficiencyAssumptions, effCache, results.warnings, warnedSet);
       const software = Math.sqrt((e.S_inference / Math.max(e.M_inference, EPSILON)) * (e.S_training / Math.max(e.M_training, EPSILON)));
       const fleetTok0 = results.fleet.fleetTokPerKwhM[0] || fleetTokNow;
-      const hwRatio = fleetTokNow / Math.max(fleetTok0, EPSILON);
+      const hwRatio = fleetTokNow / Math.max(fleetTok0, EPSILON) * fleetEff / Math.max(inferenceEff, EPSILON);
       results.fleet.wattsPerBrainEquiv.push(startW / Math.max(software * softEfficiencyCap(hwRatio, MAX_EFFICIENCY_GAIN), EPSILON));
       results.fleet.hardwarePastKnee.push(hwRatio > MAX_EFFICIENCY_GAIN);
     }
-    results.fleet.frontierTokPerKwhM.push(frontierTok0 * hwIdx / Math.max(req.kwIndex || 1, EPSILON));
+    results.fleet.frontierTokPerKwhM.push(frontierTok0 * req.hwIndex / Math.max(req.kwIndex || 1, EPSILON));
+    results.fleet.frontierTrainingIndex.push(req.trainingIndex);
+    results.fleet.frontierInferenceIndex.push(req.hwIndex);
+    results.fleet.dcTokens.push(req.tokens.gross);
+    results.fleet.normalizedTokens.push(req.tokens.normalized);
+    for (const k of ['cachedInput', 'freshInput', 'output']) results.fleet[k].push(req.tokens[k]);
     results.fleet.kwPerNewAccelerator.push(kwNew);
     results.fleet.trainingShare.push(req.requiredTotal > EPSILON ? req.requiredTraining / req.requiredTotal : 0);
     results.fleet.purchasedGW.push((purchases * kwNew) / 1e6);
@@ -2445,7 +2455,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     // Edge reporting uses the INSTALLED edge fleet (it ramps toward the
     // requirement), so energy and token share reflect what is actually served.
     const edgeServedRatio = (req.requiredEdge || 0) > EPSILON ? Math.min(1, edgeInstalledEff / req.requiredEdge) : 0;
-    const edgeEquivGW = edgeInstalledEff * kwPerEff / 1e6;
+    const edgeEquivGW = edgeInstalledEff * fleetKW / Math.max(inferenceEff, EPSILON) / 1e6;
     const dcPowerGW = (fleetKW / 1e6) * drawFactor * pue;
     const edgePowerGW = edgeEquivGW * drawFactor * pue * edgeEnergyX;
     // inferenceDemand is pre-calibration; edgeTokensTotal is post-calibration
@@ -2476,6 +2486,9 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
       yearAccum.requiredGWSum += requiredGW;
       yearAccum.months += 1;
       yearAccum.tokens += inferenceTokens;
+      for (const k of ['cachedInput', 'freshInput', 'output']) yearAccum[k] += req.tokens[k];
+      yearAccum.dcTokens += req.tokens.gross;
+      yearAccum.servedDcTokens += req.tokens.gross * served;
       yearAccum.edgeEquivGW += edgeEquivGW;
       yearAccum.edgePowerGW += edgePowerGW;
       yearAccum.dcPowerGW += dcPowerGW;
@@ -2494,6 +2507,12 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
         installedGW: fleetKW / 1e6,
         scarcityRatio: scarcity,
         extras: yearAccum && yearAccum.months ? {
+          cachedInput: yearAccum.cachedInput, freshInput: yearAccum.freshInput, output: yearAccum.output,
+          dcTokens: yearAccum.dcTokens, servedDcTokens: yearAccum.servedDcTokens,
+          trainingIndex: req.trainingIndex, inferenceIndex: req.hwIndex,
+          systemPerAccelerator: chipBillNow.total, systemPerKw: chipBillNow.total / kwNew,
+          systemPerInferenceUnit: chipBillNow.total / req.hwIndex,
+          systemPerTrainingUnit: chipBillNow.total / req.trainingIndex,
           edgeTokenShare: yearAccum.edgeShare / yearAccum.months,
           edgeEquivGW: yearAccum.edgeEquivGW / yearAccum.months,
           edgePowerGW: yearAccum.edgePowerGW / yearAccum.months,
@@ -2706,6 +2725,8 @@ export function formatNumber(num, decimals = 1) {
   if (num === null || num === undefined) return '-';
   if (!Number.isFinite(num)) return '-';
   const abs = Math.abs(num);
+  if (abs >= 1e18) return num.toExponential(decimals);
+  if (abs >= 1e15) return (num / 1e15).toFixed(decimals) + 'Q';
   if (abs >= 1e12) return (num / 1e12).toFixed(decimals) + 'T';
   if (abs >= 1e9) return (num / 1e9).toFixed(decimals) + 'B';
   if (abs >= 1e6) return (num / 1e6).toFixed(decimals) + 'M';

@@ -429,7 +429,7 @@ function DemandEngineTab({ results, assumptions }) {
               borderRadius: 'var(--radius-sm)',
               marginTop: 'var(--space-xs)'
             }}>
-              Eff. accelerators = DC tokens (after edge) / (tok/s x s/month x S<sub>t</sub> / M<sub>t</sub>); hardware gains credited per new vintage
+              Effective accelerators = normalized DC tokens / (opening tokens per kWh × kW × 730 hours × utilization)
             </div>
           </div>
           <div style={{ marginBottom: 'var(--space-md)' }}>
@@ -459,7 +459,7 @@ function DemandEngineTab({ results, assumptions }) {
             <ul style={{ marginTop: 'var(--space-xs)', paddingLeft: 'var(--space-lg)', color: 'var(--text-secondary)' }}>
               <li>M<sub>t</sub> = (1-m)<sup>t/12</sup> -- Model efficiency (compute/token) decreases</li>
               <li>S<sub>t</sub> = (1+s)<sup>t/12</sup> -- Systems throughput increases</li>
-              <li>H<sub>t</sub> = (1+h)<sup>t/12</sup> -- Hardware throughput increases</li>
+              <li>Normalized tokens weight fresh input, cached input and output against the opening mix, then divide by software gains. Training and inference use separate hardware curves.</li>
               <li>Human brain = {BRAIN.humanBrainWatts}W; hardware per watt slows at a physical knee, algorithmic gains are uncapped</li>
             </ul>
           </div>
