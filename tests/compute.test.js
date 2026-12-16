@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runSimulation } from '../src/engine/calculations.js';
 import { inferenceWork, mixedRate } from '../src/engine/workload.js';
-import { FLEET_ANCHOR, HOURS_PER_MONTH, SCENARIOS, TOKEN_MIX } from '../src/data/assumptions.js';
+import { FLEET_ANCHOR, HOURS_PER_MONTH, SCENARIOS, TOKEN_MIX, OPENING_TOKEN_SHARES, workPerToken } from '../src/data/assumptions.js';
 
 const base = runSimulation();
 function near(a, b) {
@@ -80,4 +80,22 @@ test('all scenarios conserve installed power and have finite outputs', () => {
     });
     for (const row of annual) assert.ok(Number.isFinite(row.aiRevenue), scenario.id);
   }
+});
+
+test('opening compute split is 45/35/20 and training stays near half the fleet', () => {
+  // The growth inputs were calibrated on compute shares, so the token mix must
+  // reproduce them. Splitting tokens 45/35/20 instead left agentic at ~5% of
+  // inference work and let training take ~70% of the fleet by 2030.
+  const work = Object.fromEntries(Object.entries(OPENING_TOKEN_SHARES).map(([s, share]) =>
+    [s, share * workPerToken(TOKEN_MIX.cachedInput[s], TOKEN_MIX.generated[s])]));
+  const total = Object.values(work).reduce((a, b) => a + b, 0);
+  near(work.consumer / total, 0.45);
+  near(work.enterprise / total, 0.35);
+  near(work.agentic / total, 0.20);
+  assert.ok(OPENING_TOKEN_SHARES.agentic > 0.5, 'agentic is most tokens (cached reads)');
+  for (const row of base.annual.filter(r => r.year <= 2030)) {
+    assert.ok(row.trainingShare > 0.4 && row.trainingShare < 0.6, row.year + ' training share ' + row.trainingShare);
+  }
+  const capex = y => base.annual.find(r => r.year === y).totalCapex;
+  assert.ok(capex(2027) > capex(2026) && capex(2028) > capex(2027), 'capex grows through 2028');
 });
