@@ -34,7 +34,7 @@ const yearAverages = (series, annual) => annual.map((_, i) => {
 });
 
 // Gates in reading order: demand, capital, chips, then components by name
-const GATE_ORDER = ['Plan (demand)', 'Funding', 'GPU supply (fab + inventory)'];
+const GATE_ORDER = ['Plan (demand)', 'Funding', 'GPU supply (fab output)'];
 
 const SPEND_GROUP_TITLES = {
   compute: 'Compute & servers', network: 'Networking', facility: 'Facilities', power: 'Power',
@@ -115,7 +115,7 @@ function buildSheet(annual, tiers, tierMeta, gates, spend, vintages, macro) {
       ]
     },
     {
-      title: 'Build capacity by gate (GW/yr each could support, year average)',
+      title: 'Annual build limits (GW of IT load per year, including reused sites and excluding inventory)',
       rows: gateNames.map((name) => ({
         label: name, unit: 'GW/yr', values: yearAverages(gates[name], annual), f: fmt.gw,
         bold: name === 'Funding'

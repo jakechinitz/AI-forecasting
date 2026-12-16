@@ -875,8 +875,24 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
   const buildAssumptions = deepMerge(assumptions?.build || BUILD_ASSUMPTIONS, scenarioOverrides?.build);
   const costAssumptions = mergeCostOverrides(assumptions?.costs || COST_ASSUMPTIONS, scenarioOverrides?.costs);
 
+  // Builders and suppliers look beyond the last reported date. Use the same
+  // terminal assumptions as a longer run, with no extra reported observations.
+  const pipeCfg = buildAssumptions.pipeline || {};
+  const Tc = Math.max(1, Math.round(numOr(pipeCfg.constructionMonths, 18)));
+  const slipMean = Math.max(0, numOr(pipeCfg.slipMonthsMean, 9));
+  const permitLag = Math.max(0, Math.round(numOr(pipeCfg.permitLagMonths, 6)));
+  const poolsCfg = SHARED_SUPPLY_POOLS || {};
+  const memPool = poolsCfg.memory || {};
+  const memFabLead = Math.max(1, Math.round(numOr(memPool.fabLeadMonths, 30)));
+  const industryPools = poolsCfg.industry || {};
+  const forecastMonths = months + Math.ceil(Math.max(
+    permitLag + Tc + slipMean, memFabLead,
+    ...NODES.map(n => n.leadTimeDebottleneck || 18),
+    ...Object.values(industryPools).map(cfg => numOr(cfg.leadMonths, 36))
+  ));
+
   // Precompute demand trajectories (block-chained, no discontinuities)
-  const demandTrajectories = precomputeDemandTrajectories(months, demandAssumptions);
+  const demandTrajectories = precomputeDemandTrajectories(forecastMonths, demandAssumptions);
 
   // Token demand responds to the price of a token RELATIVE TO ITS VALUE to the
   // user (a quality-adjusted price): tokens ∝ (price per token ÷ value per
@@ -910,16 +926,19 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     };
     const refPath = FINANCING_ASSUMPTIONS_BASE.paths?.priceChange || {};
     const scenPath = financingAssumptions?.paths?.priceChange || refPath;
+    // Match financing's last annual change beyond the final price input.
+    const lastPriceYear = Math.max(...Object.keys(refPath).map(Number));
     const changeIn = (path, year) => {
-      const v = numOr(path[year], NaN);
-      return Number.isFinite(v) ? Math.max(-0.99, v) : Math.max(-0.99, numOr(refPath[year], 0));
+      const key = Math.min(year, lastPriceYear);
+      const v = numOr(path[year] ?? path[key], NaN);
+      return Math.max(-0.99, Number.isFinite(v) ? v : numOr(refPath[key], 0));
     };
     const refEffCache = {};
-    const refPrice = new Float64Array(months);
-    const scenPrice = new Float64Array(months);
-    const refTokenPrice = new Float64Array(months);
+    const refPrice = new Float64Array(forecastMonths);
+    const scenPrice = new Float64Array(forecastMonths);
+    const refTokenPrice = new Float64Array(forecastMonths);
     refPrice[0] = 1; scenPrice[0] = 1; refTokenPrice[0] = 1;
-    for (let m = 1; m < months; m++) {
+    for (let m = 1; m < forecastMonths; m++) {
       const year = calendarYearOf(m);
       refPrice[m] = refPrice[m - 1] * Math.pow(1 + changeIn(refPath, year), 1 / 12);
       scenPrice[m] = scenPrice[m - 1] * Math.pow(1 + changeIn(scenPath, year), 1 / 12);
@@ -927,13 +946,13 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
       const softwareGain = (1 / Math.max(e.M_inference, EPSILON)) * e.S_inference;
       refTokenPrice[m] = refPrice[m] / Math.max(softwareGain, EPSILON);
     }
-    const startMonth = Math.min(months - 1, Math.max(0, (startYear - GLOBAL_PARAMS.startYear) * 12));
+    const startMonth = Math.min(forecastMonths - 1, Math.max(0, (startYear - GLOBAL_PARAMS.startYear) * 12));
     const impliedShare = epsBase / epsCal - 1;
-    const factor = new Float64Array(months);
-    const revenueFactor = new Float64Array(months);
-    const valueIndex = new Float64Array(months); // ln value per token since Jan-26
+    const factor = new Float64Array(forecastMonths);
+    const revenueFactor = new Float64Array(forecastMonths);
+    const valueIndex = new Float64Array(forecastMonths); // ln value per token since Jan-26
     let lnValue = 0;
-    for (let m = 0; m < months; m++) {
+    for (let m = 0; m < forecastMonths; m++) {
       if (m > 0) {
         const g = valueGrowthIn(calendarYearOf(m));
         lnValue += g === 'implied'
@@ -951,7 +970,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
       factor[m] = clamp(Math.exp(lnF), 1e-4, 1e4);
       revenueFactor[m] = clamp(Math.exp(lnF + lnRel), 1e-4, 1e4);
     }
-    for (let m = 0; m < months; m++) valueIndex[m] = Math.exp(valueIndex[m]);
+    for (let m = 0; m < forecastMonths; m++) valueIndex[m] = Math.exp(valueIndex[m]);
     return { factor, revenueFactor, eps, scenPrice, valueIndex };
   })();
   for (const seg of Object.keys(demandTrajectories.inference)) {
@@ -1008,7 +1027,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     defaults: FINANCING_ASSUMPTIONS_BASE
   });
   const response = buildAssumptions.demandResponse || {};
-  const mix = Array.from({ length: months }, (_, month) => {
+  const mix = Array.from({ length: forecastMonths }, (_, month) => {
     const shares = key => Object.fromEntries(Object.entries(TOKEN_MIX[key]).map(([s, fallback]) =>
       [s, clamp(demandValueAt(month, demandAssumptions, b => numOr(b?.[key]?.[s], fallback)), 0, 1)]));
     return {
@@ -1198,9 +1217,9 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
   // Memory content per accelerator (compounded annual growth by time block)
   const memGrowthCfg = TRANSLATION_INTENSITIES?.gpuToComponents?.memoryContentGrowth || {};
   const contentIndex = (sched) => {
-    const arr = new Float64Array(months);
+    const arr = new Float64Array(forecastMonths);
     arr[0] = 1;
-    for (let m = 1; m < months; m++) arr[m] = arr[m - 1] * Math.pow(1 + blendBlockValue(m, (key) => numOr(sched?.[key], 0)), 1 / 12);
+    for (let m = 1; m < forecastMonths; m++) arr[m] = arr[m - 1] * Math.pow(1 + blendBlockValue(m, (key) => numOr(sched?.[key], 0)), 1 / 12);
     return arr;
   };
   const hbmContentIndex = contentIndex(memGrowthCfg.hbmGb);
@@ -1210,8 +1229,8 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
   // Ultra SKU on HBM shortage): content growth slows, fully stopping when
   // supply covers ≤70% of need. memContentLag holds the growth withheld.
   const memContentLag = { hbm: 1, dram: 1 };
-  const hbmIdx = (k) => hbmContentIndex[Math.min(Math.max(k, 0), months - 1)] * memContentLag.hbm;
-  const dramIdx = (k) => hostDramContentIndex[Math.min(Math.max(k, 0), months - 1)] * memContentLag.dram;
+  const hbmIdx = (k) => hbmContentIndex[Math.min(Math.max(k, 0), forecastMonths - 1)] * memContentLag.hbm;
+  const dramIdx = (k) => hostDramContentIndex[Math.min(Math.max(k, 0), forecastMonths - 1)] * memContentLag.dram;
   const cpuContentIndex = contentIndex(memGrowthCfg.cpuPerGpu);
   const ssdContentIndex = contentIndex(memGrowthCfg.ssdTb);
 
@@ -1221,13 +1240,9 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
   const priceIndexOf = (nodeId) => lastPriceIndex[nodeId] ?? 1;
 
   // --- build pipeline, procurement and demand response ---
-  const pipeCfg = buildAssumptions.pipeline || {};
   const procCfg = buildAssumptions.procurement || {};
   const drCfg = buildAssumptions.demandResponse || {};
-  const Tc = Math.max(1, Math.round(numOr(pipeCfg.constructionMonths, 18)));
-  const slipMean = Math.max(0, numOr(pipeCfg.slipMonthsMean, 9));
   const onTimeShareAt = (m) => clamp(scheduleValue(pipeCfg.onTimeShareSchedule, Math.max(0, m), 'share', 0.72), 0, 1);
-  const permitLag = Math.max(0, Math.round(numOr(pipeCfg.permitLagMonths, 6)));
   const startSmoothing = Math.max(1, numOr(pipeCfg.startSmoothingMonths, 12));
   const openingStarts = Math.max(0, numOr(pipeCfg.openingStartsMWPerMonth, 0));
   const procLead = Math.max(0, Math.round(numOr(procCfg.procurementLeadMonths, 3)));
@@ -1281,6 +1296,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     backupMwPerMw: backupMwPerMwFacility
   });
   const desiredStartsQueue = [];
+  let plannedPaceMW = openingStarts;
   // Developers react to funding conditions over a year, not a single month
   const fundingHistory = [];
   const chipSpendHistory = [];
@@ -1362,9 +1378,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
   //  - Industry pools: AI's slice of grid, turbine, transformer and
   //    construction-labor output.
   // Nodes inside a pool grow with demand; the pool is the physical ceiling.
-  const poolsCfg = SHARED_SUPPLY_POOLS || {};
   const lePool = poolsCfg.leadingEdge || {};
-  const memPool = poolsCfg.memory || {};
   const logicShareOfEuv = lePool.logicShareOfEuv ?? 0.65;
   const waferStartsPerToolMonth = lePool.waferStartsPerToolMonth ?? 2000;
   const leAiMaxShare = lePool.aiMaxShare ?? 0.8;
@@ -1374,16 +1388,14 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
   // AI memory demand outruns planned capacity. A decision takes
   // fabLeadMonths to reach output, and total bit growth over any 12 months
   // is capped at maxBitGrowth (fab construction, tools, density scaling).
-  const memFabLead = Math.max(1, Math.round(numOr(memPool.fabLeadMonths, 30)));
   const memMaxGrowth = Math.max(0, numOr(memPool.maxBitGrowth, 0.30));
-  const dramPlan = new Float64Array(months + memFabLead + 1);
+  const dramPlan = new Float64Array(forecastMonths + memFabLead + 1);
   dramPlan[0] = memPool.dramGbPerMonthStart ?? 3.0e9;
   for (let m = 1; m < dramPlan.length; m++) {
     dramPlan[m] = dramPlan[m - 1] * Math.pow(1 + scheduleValue(memPool.growthSchedule, m - 1, 'growth', 0.15), 1 / 12);
   }
   let dramGbPerMonth = dramPlan[0];
   results.pools = { aiWaferCeiling: [], aiMemoryCeilingGb: [], leadingEdgeScale: [], memoryScale: [], euvLogicInstalled: [], industry: {} };
-  const industryPools = poolsCfg.industry || {};
   // Industry output paths (power, transformers, trades): the growth schedule
   // is the floor; when AI demand one lead time out outruns AI's share of the
   // planned output, the industry adds capacity (factories, utility build-out,
@@ -1393,7 +1405,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
   const industryPlan = {};
   for (const [id, cfg] of Object.entries(industryPools)) {
     const lead = Math.max(1, Math.round(numOr(cfg.leadMonths, 36)));
-    const plan = new Float64Array(months + lead + 1);
+    const plan = new Float64Array(forecastMonths + lead + 1);
     plan[0] = cfg.industryStart || 0;
     for (let m = 1; m < plan.length; m++) plan[m] = plan[m - 1] * Math.pow(1 + scheduleValue(cfg.growthSchedule, m - 1, 'growth', 0.05), 1 / 12);
     industryPlan[id] = { plan, lead, maxGrowth: Math.max(0, numOr(cfg.maxGrowth, 0)) };
@@ -1401,7 +1413,8 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     results.pools.industry[id] = { ceiling: [], aiShare: [], binding: [] };
   }
 
-  // Diagnostic: annualized GW each gate could support, per month
+  // Annualize monthly flows only. Inventories can cover a temporary
+  // shortfall at dispatch, but cannot be drawn again every month.
   results.gates = {};
   const recordGateKW = (name, kw, m) => {
     if (!results.gates[name]) results.gates[name] = new Array(months).fill(null);
@@ -1455,7 +1468,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     const getDemandGrowthRatio = (lookAheadMonths, perKwBasis = false) => {
       const key = `${lookAheadMonths}:${perKwBasis ? 1 : 0}`;
       if (demandForecastCache[key] !== undefined) return demandForecastCache[key];
-      const futureMonth = Math.min(month + lookAheadMonths, months - 1);
+      const futureMonth = Math.min(month + lookAheadMonths, forecastMonths - 1);
       if (futureMonth <= month || req.requiredTotal <= EPSILON) {
         demandForecastCache[key] = 1;
         return 1;
@@ -1553,6 +1566,8 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     const dcEffRetire = dcRet.eff;
     const infEffRetire = infRet.eff;
     const retiredKW = dcRet.kw + infRet.kw;
+    // The pool totals are updated after dispatch. Exclude the space released now.
+    const activeKW = Math.max(0, gpuState.installedKW + infState.installedKW - retiredKW);
     readyShellsMW += (retiredKW * pue) / 1000;
     // kW retiring at a future month (buyers order replacements ahead)
     const retiringKwAt = (m) => {
@@ -1604,7 +1619,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
         billedTokens += r.tokens.gross * served;
         billedNormalized += r.tokens.normalized * served;
       }
-      const midEff = getEfficiencyMultipliers(Math.min(month + 6, months - 1), efficiencyAssumptions, effCache, results.warnings, warnedSet);
+      const midEff = getEfficiencyMultipliers(Math.min(month + 6, forecastMonths - 1), efficiencyAssumptions, effCache, results.warnings, warnedSet);
       // New-build capex per GW IT at this month's prices (cost model)
       const chipBill = costs.chipBill(month, kwNew, monthIntensity, priceIndexOf);
       const facBill = costs.facilityBill(month, facilityCtx(lastGridShare, kwNew), priceIndexOf);
@@ -1670,7 +1685,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
       // Content growth this month, scaled down when supply falls short of need
       const coverage = hbmNeed + dramNeed > EPSILON ? aiMemCeiling / (hbmNeed + dramNeed) : 1;
       const withheld = 1 - clamp((coverage - 0.7) / 0.3, 0, 1);
-      if (withheld > 0 && month + 1 < months) {
+      if (withheld > 0 && month + 1 < forecastMonths) {
         memContentLag.hbm *= Math.pow(hbmContentIndex[month] / hbmContentIndex[month + 1], withheld);
         memContentLag.dram *= Math.pow(hostDramContentIndex[month] / hostDramContentIndex[month + 1], withheld);
       }
@@ -1754,17 +1769,11 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     // =======================================================
     // STEP 2: CONSTRUCTION PIPELINE (labor-paced; funding applied below)
     // =======================================================
-    // Developers start projects to cover the facility capacity they expect to
-    // need at completion (construction time + expected slip), decided
-    // permitLagMonths earlier. Starts = the monthly growth in that need (keep
-    // pace) + the gap between need and what is already committed, closed over
-    // startSmoothingMonths (anchoring and adjustment; the committed side
-    // includes projects still in permitting, so the lag does not overshoot).
+    // A decision today first waits for permits, then construction and delays.
+    // Plan against capacity already occupied, vacant, under way or in permitting.
     {
-      // Completion horizon; past the model's last month the need is
-      // extrapolated at its recent growth (else starts collapse at the end)
-      const horizonTrue = month + Tc + Math.round(slipMean * (1 - onTimeShareAt(month + Tc)));
-      const horizon = Math.min(horizonTrue, months - 1);
+      const scheduled = month + permitLag + Tc;
+      const horizon = scheduled + Math.round(slipMean * (1 - onTimeShareAt(scheduled)));
       const neededMWAt = (h) => {
         const fut = requirements(h, scaleUsed);
         let remainKW = 0, remainEff = 0;
@@ -1791,7 +1800,9 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
         const chipAt = (k) => Math.min(supplyKWpm * Math.pow(1 + supplyGrowth, k / 12), memChipKWAt(month + k));
         const powerAt = (k) => powerKWpm * Math.pow(1 + powerGrowthExpected, k / 12);
         let chipsKW = stockKWNow;
-        let hookupsKW = 0;
+        // Scheduled replacements can use released connections once. Only
+        // newly built connections enter the extrapolated growth rate.
+        let hookupsKW = Math.max(0, activeKW - remainKW);
         for (let k = 1; k <= h - month; k++) { chipsKW += chipAt(k); hookupsKW += powerAt(k); }
         const slackKW = maxVacancyMonths * Math.min(chipAt(h - month), powerAt(h - month));
         const fillableMW = ((remainKW + Math.min(chipsKW, hookupsKW) + slackKW) * pue) / 1000;
@@ -1841,14 +1852,20 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
       const needGrowth = paceSpan > 0 && needEarlier > EPSILON && neededAtHorizon > needEarlier
         ? Math.pow(neededAtHorizon / needEarlier, 1 / paceSpan)
         : 1;
-      const neededMW = neededAtHorizon * Math.pow(needGrowth, horizonTrue - horizon);
-      const paceMW = neededMW * (1 - 1 / needGrowth);
+      // Developers revise the pace of new commitments over the same window
+      // used to close the capacity gap. Spending still follows actual projects.
+      const paceMW = neededAtHorizon * (1 - 1 / needGrowth);
+      plannedPaceMW += (paceMW - plannedPaceMW) / startSmoothing;
       const pipelineMW = buckets.reduce((s, b) => s + b.mw, 0);
-      const occupiedMW = ((gpuState.installedKW + infState.installedKW) * pue) / 1000;
+      const occupiedMW = activeKW * pue / 1000;
       let decidedMW = 0;
-      for (let k = Math.max(0, month - permitLag + 1); k < month; k++) decidedMW += desiredStartsQueue[k] || 0;
+      // Include this month's imminent starts until they enter construction,
+      // including permits already in flight on the opening date.
+      for (let k = month - permitLag; k < month; k++) {
+        decidedMW += k < 0 ? openingStarts : (desiredStartsQueue[k] || 0);
+      }
       const committedMW = occupiedMW + readyShellsMW + pipelineMW + decidedMW;
-      desiredStartsQueue[month] = Math.max(0, paceMW + (neededMW - committedMW) / startSmoothing);
+      desiredStartsQueue[month] = Math.max(0, plannedPaceMW + (neededAtHorizon - committedMW) / startSmoothing);
     }
     const startsWanted = month < permitLag ? openingStarts : (desiredStartsQueue[month - permitLag] || 0);
 
@@ -1921,16 +1938,21 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
 
     // Chip-side supply: accelerator fabs and every per-accelerator component
     let chipLimit = Infinity;
+    let sustainableUnits = gpuEffCapTotal;
     let chipLimitNode = null;
     for (const [nodeId, intensity] of Object.entries(monthIntensity)) {
       if (!CHIP_SIDE_NODES.has(nodeId)) continue;
       const potential = potentials[nodeId];
       if (potential === undefined || !(intensity > 0)) continue;
       const supported = potential / intensity;
-      recordGateKW(NODE_MAP.get(nodeId)?.name || nodeId, supported * kwNew, month);
+      // Edge has first call on shared capacity. Vendor stock still counts
+      // toward this month's physical purchases via 'supported'.
+      const rate = Math.max(0, monthEffCap[nodeId] - (edgeDemand[nodeId] || 0) * edgeServedFrac) / intensity;
+      sustainableUnits = Math.min(sustainableUnits, rate);
+      recordGateKW(NODE_MAP.get(nodeId)?.name || nodeId, rate * kwNew, month);
       if (supported < chipLimit) { chipLimit = supported; chipLimitNode = NODE_MAP.get(nodeId)?.name || nodeId; }
     }
-    recordGateKW('GPU supply (fab + inventory)', gpuAvailable * kwNew, month);
+    recordGateKW('GPU supply (fab output)', gpuEffCapTotal * kwNew, month);
     const physicalUnits = Math.min(desiredUnits, gpuAvailable, chipLimit);
 
     // Funding: this month's budget pays construction already under way first
@@ -1961,9 +1983,9 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     costs.book(month, chipBillNow, purchases, 'perUnit', 'qtyPerUnit');
     const chipSpend = purchases * chipBillNow.total;
     chipSpendHistory.push(chipSpend);
-    chipCapKWHistory.push(Math.min(gpuAvailable, chipLimit) * kwNew);
+    chipCapKWHistory.push(sustainableUnits * kwNew);
     if (chipCapKWHistory.length > 24) chipCapKWHistory.shift();
-    hookupKWHistory.push(Number.isFinite(hookupKWNow) ? hookupKWNow : 0);
+    hookupKWHistory.push(Number.isFinite(hookupKWNow) ? Math.max(0, hookupKWNow - retiredKW) : 0);
     if (hookupKWHistory.length > 24) hookupKWHistory.shift();
     memNeedPrev.units = desiredUnits;
     memNeedPrev.edgeDram = (edgeDemand.dram_server || 0) * edgeServedFrac;
@@ -1973,7 +1995,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
       const at = month + memFabLead;
       if (at < dramPlan.length) {
         const memUnitNow = (monthIntensity.hbm_stacks || 0) * gbPerHbmStackNow * (memPool.hbmWaferAreaMultiplier ?? 3) + (monthIntensity.dram_server || 0);
-        const contentGrowth = (hbmContentIndex[Math.min(at, months - 1)] / hbmContentIndex[month] + hostDramContentIndex[Math.min(at, months - 1)] / hostDramContentIndex[month]) / 2;
+        const contentGrowth = (hbmContentIndex[Math.min(at, forecastMonths - 1)] / hbmContentIndex[month] + hostDramContentIndex[Math.min(at, forecastMonths - 1)] / hostDramContentIndex[month]) / 2;
         const aiMemFuture = (desiredUnits * memUnitNow + (edgeDemand.dram_server || 0)) * getDemandGrowthRatio(memFabLead) * contentGrowth;
         const neededTotal = aiMemFuture / Math.max(memPool.aiMaxShare ?? 0.6, EPSILON);
         const cap12 = dramPlan[Math.max(0, at - 12)] * (1 + scheduleValue(memPool.maxBitGrowthSchedule, at, 'growth', memMaxGrowth));
@@ -2018,8 +2040,11 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     // transformers and staff (their shells were returned to readyShellsMW).
     const gateKW = {};
     const gateLabel = {};
-    const addGate = (label, kw) => { gateKW[label] = kw; };
-    addGate('DC shells', (readyShellsMW * 1000) / pue);
+    const addGate = (label, availableKW, flowKW = availableKW) => {
+      gateKW[label] = availableKW;
+      recordGateKW(label, flowKW, month);
+    };
+    addGate('DC shells', readyShellsMW * 1000 / pue, completedMW * 1000 / pue + retiredKW);
     addGate(POWER_HOOKUP_LABEL, hookupKWNow);
     for (const id of ENERGIZE_SIDE_NODES) {
       if (id === 'grid_interconnect' || id === 'off_grid_power' || potentials[id] === undefined) continue;
@@ -2032,10 +2057,10 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
         const units = (monthIntensity.liquid_cooling || 0) > 0 ? potentials[id] / monthIntensity.liquid_cooling : Infinity;
         addGate(name, units * kwPerUnit);
       } else {
-        addGate(name, intensityKw > EPSILON ? potentials[id] / intensityKw + retiredKW : Infinity);
+        const withReuse = units => intensityKw > EPSILON ? units / intensityKw + retiredKW : Infinity;
+        addGate(name, withReuse(potentials[id]), withReuse(monthEffCap[id]));
       }
     }
-    Object.entries(gateKW).forEach(([label, kw]) => recordGateKW(label, kw, month));
     let kwLimit = Infinity;
     let kwLimitLabel = null;
     Object.entries(gateKW).forEach(([label, kw]) => { if (kw < kwLimit) { kwLimit = kw; kwLimitLabel = label; } });
@@ -2112,7 +2137,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     if ((month - gpuState.lastExpansionMonth) > gpuCooldown && gpuUtilization >= UTILIZATION_GATE_FLOOR) {
       const gpuGrowthRatio = getDemandGrowthRatio(gpuLeadTime);
       const forecastGpuDemand = desiredUnits * gpuGrowthRatio;
-      const gpuFutureMonth = Math.min(month + gpuLeadTime, months - 1);
+      const gpuFutureMonth = Math.min(month + gpuLeadTime, forecastMonths - 1);
       const forecastGpuCap = calculateCapacity(gpuNode, gpuFutureMonth, scenarioOverrides, gpuState.dynamicExpansions, runningSupplyMult['gpu_datacenter'] || 1);
       const forecastInfCap = calculateCapacity(infNode, gpuFutureMonth, scenarioOverrides, infState.dynamicExpansions, runningSupplyMult['gpu_inference'] || 1);
       const forecastGpuEffCap = effectiveCapacity(gpuNode, gpuFutureMonth, forecastGpuCap)
@@ -2331,7 +2356,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
         if (canExpand && (month - state.lastExpansionMonth) > compCooldown && compUtilization >= UTILIZATION_GATE_FLOOR) {
           const growthRatio = getDemandGrowthRatio(compLeadTime, isInfra);
           const forecastDemand = effectiveDemand * growthRatio;
-          const compFutureMonth = Math.min(month + compLeadTime, months - 1);
+          const compFutureMonth = Math.min(month + compLeadTime, forecastMonths - 1);
           const futureCap = calculateCapacity(node, compFutureMonth, scenarioOverrides, state.dynamicExpansions, runningSupplyMult[node.id] || 1);
           const futureEffCap = effectiveCapacity(node, compFutureMonth, futureCap);
           if (forecastDemand > futureEffCap) {
