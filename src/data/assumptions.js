@@ -95,9 +95,36 @@ export const GLOBAL_PARAMS = {
     // fleet is turning over to Blackwell Ultra/Rubin. Output view: ~0.3 Wh per
     // 500-token response (Epoch) ≈ 2 J/token, i.e. ~20-200 W to match a
     // person's text output incl. reasoning tokens.
-    // Hardware gains per watt slow at the engine's physical knee
-    // (MAX_EFFICIENCY_GAIN); algorithmic gains have no physical floor.
+    // Hardware and software gains both approach the ceilings in
+    // efficiencyLimits below.
     startingWattsPerBrainEquiv: 500
+  },
+
+  // Ceilings on cumulative efficiency gains vs Jan 2026. Gains follow the input
+  // rates while far below a ceiling and flatten as they approach it:
+  //   gain = raw / (1 + (raw / ceiling)^k)^(1/k), k = sharpness
+  // so no rate setting or scenario can push efficiency past these limits.
+  efficiencyLimits: {
+    // Operations per joule on new hardware (the "electron" limit). A logic
+    // switch plus its wiring stores ~1e-16 J today (~0.3 fF at 0.7 V), about
+    // 20,000 kT. Charge-based logic at room temperature cannot go much below
+    // ~0.3 V (leakage: 60 mV/decade) or shrink wire capacitance more than a
+    // few times, which leaves ~15-25x at the device. Specialised chips,
+    // computing in or next to memory and optical links (most inference energy
+    // moves weights, not arithmetic) add perhaps another ~5-10x. Range
+    // 50-1,000x; beyond that needs new physics (reversible or cryogenic logic).
+    // The earlier 1,400x "knee" kept growing past the knee and was never
+    // reached (base hardware gains ~47x by 2045).
+    hardwarePerWatt: 200,
+    // Compute per token of the served mix ("loss maxing out"). A model of a
+    // given capability cannot be shrunk without limit: weights are already
+    // heading to ~4 bits (floor ~1-2), a network stores only a few bits per
+    // parameter, and batching/caching gains are one-off. Roughly 3x precision
+    // x 5x sparsity x 20-30x distillation x 3x serving. Range 100-10,000x;
+    // this is the least certain number here. Uncapped, the input rates
+    // compound to ~6,400x by 2045.
+    software: 1000,
+    sharpness: 2
   }
 };
 
@@ -501,7 +528,7 @@ const buildEfficiencyBlocks = () => {
   // tokens/kWh = (1+h)(1+h_memory)/(1+kw_growth)):
   //   Y1 3.76x / 1.46x, Y2 2.48x / 1.40x, Y3 1.94x / 1.34x, Y4 1.64x / 1.31x,
   //   Y5 1.43x / 1.32x, Y6-10 1.45x / 1.23x, Y11-15 1.40x / 1.16x, Y16-20 1.35x / 1.11x
-  // Algorithmic (software) gains have no physical floor and stay strong after
+  // Algorithmic (software) gains stay strong after
   // 2030; hardware gains per watt slow toward physical limits (the engine
   // applies its efficiency knee to hardware only).
   // Year 2: still strong, decelerating

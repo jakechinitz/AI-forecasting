@@ -221,24 +221,25 @@ function getNodeType(nodeId) {
 
 const EPSILON = 1e-10;
 
-// Hardware efficiency ceiling (soft knee) on throughput per WATT: gains below
-// the knee are linear; above, logarithmic diminishing returns (energy per
-// operation approaching physical limits). The knee is the ratio of current GPU
-// power to a practical floor of 0.5 W. Algorithmic (software) efficiency has
-// no physical floor and is not capped.
-export const CURRENT_GPU_WATTS = 700;
-export const THERMODYNAMIC_FLOOR_WATTS = 0.5;
-export const MAX_EFFICIENCY_GAIN = CURRENT_GPU_WATTS / THERMODYNAMIC_FLOOR_WATTS;  // 1400×
+// Efficiency ceilings (GLOBAL_PARAMS.efficiencyLimits): cumulative gains vs
+// Jan 2026 follow the input rates while far below the ceiling and flatten as
+// they approach it. Hardware: operations per joule on new accelerators
+// (device physics). Software: compute per token (a model of a given
+// capability cannot be shrunk without limit).
+const LIMITS = GLOBAL_PARAMS.efficiencyLimits || {};
+export const HARDWARE_PER_WATT_CEILING = Math.max(1, numOrDefault(LIMITS.hardwarePerWatt, 200));
+export const SOFTWARE_CEILING = Math.max(1, numOrDefault(LIMITS.software, 1000));
+const LIMIT_SHARPNESS = Math.max(0.5, numOrDefault(LIMITS.sharpness, 2));
+function numOrDefault(v, d) { return Number.isFinite(v) ? v : d; }
 
 /**
- * Soft asymptotic efficiency cap with diminishing returns above the knee.
- * Below the knee: gain = raw (linear, unchanged).
- * Above the knee: gain = knee × (1 + ln(raw / knee)) — logarithmic.
- * Continuous at the knee. Always increasing, but dramatically slower above it.
+ * Smooth ceiling: ~raw while raw << ceiling, never above ceiling.
+ * At raw = ceiling/4 the gain is 3% below raw (sharpness 2); at raw = ceiling
+ * it is 29% below; it approaches the ceiling from underneath after that.
  */
-export function softEfficiencyCap(raw, knee) {
-  if (raw <= knee) return raw;
-  return knee * (1 + Math.log(raw / knee));
+export function saturate(raw, ceiling = Infinity, sharpness = LIMIT_SHARPNESS) {
+  if (!(raw > 0) || !Number.isFinite(ceiling)) return raw;
+  return raw / Math.pow(1 + Math.pow(raw / ceiling, sharpness), 1 / sharpness);
 }
 
 // Planning knobs
@@ -566,11 +567,14 @@ function getEfficiencyMultipliers(month, assumptions, cache, warnings, warnedSet
   if (cache[month]) return cache[month];
 
   if (month === 0) {
-    cache[0] = { M_inference: 1, M_training: 1, S_inference: 1, S_training: 1, H: 1, H_memory: 1, H_training: 1, KW: 1 };
+    const raw0 = { M_inference: 1, M_training: 1, S_inference: 1, S_training: 1, H: 1, H_memory: 1, H_training: 1, KW: 1 };
+    cache[0] = { ...raw0, raw: raw0, softwareRawInference: 1, softwareRawTraining: 1 };
     return cache[0];
   }
 
-  const prev = getEfficiencyMultipliers(month - 1, assumptions, cache, warnings, warnedSet);
+  // Input rates compound on the uncapped (raw) state; the ceilings apply to the
+  // cumulative gain, so they hold whatever the rates or scenario scaling.
+  const prev = getEfficiencyMultipliers(month - 1, assumptions, cache, warnings, warnedSet).raw;
   // Rates blended across block edges (see getBlockWeightsForMonth)
   const blockOf = (key) => assumptions?.[key] || EFFICIENCY_ASSUMPTIONS?.[key] || EFFICIENCY_ASSUMPTIONS?.base || {};
   const rate = (pick, fallback) => blendBlockValue(month, (key) => resolveGrowthRate(pick(blockOf(key)), fallback));
@@ -619,8 +623,20 @@ function getEfficiencyMultipliers(month, assumptions, cache, warnings, warnedSet
     warnedSet.add('eff_sign_trn');
   }
 
-  cache[month] = cur;
-  return cur;
+  // Software ceiling: 1/M × S is the cumulative gain in tokens per unit of
+  // compute. M and S are only ever used as that product, so the ceiling is
+  // applied by scaling M.
+  const rawInf = cur.S_inference / Math.max(cur.M_inference, EPSILON);
+  const rawTrn = cur.S_training / Math.max(cur.M_training, EPSILON);
+  cache[month] = {
+    ...cur,
+    M_inference: cur.S_inference / Math.max(saturate(rawInf, SOFTWARE_CEILING), EPSILON),
+    M_training: cur.S_training / Math.max(saturate(rawTrn, SOFTWARE_CEILING), EPSILON),
+    softwareRawInference: rawInf,
+    softwareRawTraining: rawTrn,
+    raw: cur
+  };
+  return cache[month];
 }
 
 /**
@@ -639,8 +655,8 @@ function computeRequiredGpus(month, trajectories, demandAssumptions, efficiencyA
   // Physical work is denominated in opening-frontier accelerator months.
   // Software applies fleet-wide. Hardware is fixed at purchase, even in inventory.
   const kwIdx = Math.max(eff.KW, EPSILON);
-  const hwIndex = softEfficiencyCap((eff.H * eff.H_memory) / kwIdx, MAX_EFFICIENCY_GAIN) * kwIdx;
-  const trainingIndex = softEfficiencyCap(eff.H_training / kwIdx, MAX_EFFICIENCY_GAIN) * kwIdx;
+  const hwIndex = saturate((eff.H * eff.H_memory) / kwIdx, HARDWARE_PER_WATT_CEILING) * kwIdx;
+  const trainingIndex = saturate(eff.H_training / kwIdx, HARDWARE_PER_WATT_CEILING) * kwIdx;
   const efficiencyGain = (1 / Math.max(eff.M_inference, EPSILON)) * eff.S_inference;
 
   // Per-segment GPU demand (with demandScale applied to token volumes)
@@ -936,15 +952,26 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     const refEffCache = {};
     const refPrice = new Float64Array(forecastMonths);
     const scenPrice = new Float64Array(forecastMonths);
+    // refTokenPrice: the price path the growth inputs embed (base efficiency
+    // rates, no ceiling). actTokenPrice: the same path held back once this
+    // run's software gain is at its ceiling and below the embedded gain. When
+    // the ceiling slows the fall in price per token, token demand slows with
+    // it (at ε = 1 compute demand is unchanged: fewer, dearer tokens). A
+    // scenario's faster or slower efficiency rates still do not move demand.
     const refTokenPrice = new Float64Array(forecastMonths);
-    refPrice[0] = 1; scenPrice[0] = 1; refTokenPrice[0] = 1;
+    const actTokenPrice = new Float64Array(forecastMonths);
+    refPrice[0] = 1; scenPrice[0] = 1; refTokenPrice[0] = 1; actTokenPrice[0] = 1;
     for (let m = 1; m < forecastMonths; m++) {
       const year = calendarYearOf(m);
       refPrice[m] = refPrice[m - 1] * Math.pow(1 + changeIn(refPath, year), 1 / 12);
       scenPrice[m] = scenPrice[m - 1] * Math.pow(1 + changeIn(scenPath, year), 1 / 12);
       const e = getEfficiencyMultipliers(m, EFFICIENCY_ASSUMPTIONS, refEffCache, [], new Set());
-      const softwareGain = (1 / Math.max(e.M_inference, EPSILON)) * e.S_inference;
-      refTokenPrice[m] = refPrice[m] / Math.max(softwareGain, EPSILON);
+      const embedded = Math.max(e.softwareRawInference, EPSILON);
+      const run = getEfficiencyMultipliers(m, efficiencyAssumptions, effCache, results.warnings, warnedSet);
+      const runGain = (1 / Math.max(run.M_inference, EPSILON)) * run.S_inference;
+      const held = Math.min(1, runGain / Math.max(Math.min(run.softwareRawInference, embedded), EPSILON));
+      refTokenPrice[m] = refPrice[m] / embedded;
+      actTokenPrice[m] = refPrice[m] / (embedded * held);
     }
     const startMonth = Math.min(forecastMonths - 1, Math.max(0, (startYear - GLOBAL_PARAMS.startYear) * 12));
     const impliedShare = epsBase / epsCal - 1;
@@ -963,12 +990,16 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
       const lnRel = Math.log(scenPrice[m] / refPrice[m]);
       let lnF = -eps * lnRel;
       if (m > startMonth) {
-        const x = Math.log(refTokenPrice[startMonth] / refTokenPrice[m]); // fall in ln price since start
+        // Fall in ln price per token since start: embedded in the growth
+        // inputs (x) and actual, after the software ceiling (xAct)
+        const x = Math.log(refTokenPrice[startMonth] / refTokenPrice[m]);
+        const xAct = Math.log(actTokenPrice[startMonth] / actTokenPrice[m]);
         const v = lnValue - valueIndex[startMonth];
-        lnF += eps * (v + x) - epsBase * x;
+        lnF += eps * (v + xAct) - epsBase * x;
       }
       factor[m] = clamp(Math.exp(lnF), 1e-4, 1e4);
-      revenueFactor[m] = clamp(Math.exp(lnF + lnRel), 1e-4, 1e4);
+      // Token revenue = tokens × compute price ÷ software gain
+      revenueFactor[m] = clamp(Math.exp(lnF + lnRel + Math.log(actTokenPrice[m] / refTokenPrice[m])), 1e-4, 1e4);
     }
     for (let m = 0; m < forecastMonths; m++) valueIndex[m] = Math.exp(valueIndex[m]);
     return { factor, revenueFactor, eps, scenPrice, valueIndex };
@@ -1344,7 +1375,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
   results.fleet = {
     installedGW: [], requiredGW: [], deployedGW: [], retiredGW: [],
     binding: [], procurementBinding: [], installedAccelerators: [],
-    fleetTokPerKwhM: [], frontierTokPerKwhM: [], kwPerNewAccelerator: [], wattsPerBrainEquiv: [], hardwarePastKnee: [],
+    fleetTokPerKwhM: [], frontierTokPerKwhM: [], kwPerNewAccelerator: [], wattsPerBrainEquiv: [], hardwareLimitShare: [], softwareLimitShare: [],
     trainingShare: [], frontierTrainingIndex: [], frontierInferenceIndex: [],
     freshInput: [], cachedInput: [], output: [], normalizedTokens: [], dcTokens: [],
     // Build pipeline and procurement
@@ -1629,7 +1660,7 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
         openingGW: totalKW / 1e6,
         openingFleetTokPerKwhM: totalKW > EPSILON ? frontierTok0 * kw0 * openingInf / totalKW : frontierTok0,
         billedTokens, billedNormalized,
-        frontierTokPerKwhM: frontierTok0 * (midEff.H * midEff.H_memory) / Math.max(midEff.KW, EPSILON),
+        frontierTokPerKwhM: frontierTok0 * saturate((midEff.H * midEff.H_memory) / Math.max(midEff.KW, EPSILON), HARDWARE_PER_WATT_CEILING),
         trainingShare: 1 - inferenceCapacitySum / Math.max(yearLen * openingInf, EPSILON),
         priorScarcityRatio: totalEff > EPSILON ? Math.max(0, req.requiredTotal - totalEff) / totalEff : 0,
         premium: premiumNow,
@@ -2428,16 +2459,19 @@ export function runSimulation(assumptions, scenarioOverrides = {}) {
     {
       // Facility watts per brain-equivalent of cognitive work, fleet average:
       // the 2026 level improved by the fleet's own hardware tokens/kWh (vintage
-      // mix and kW per accelerator included; diminishing returns past the
-      // hardware knee) times software gains (blended inference/training,
-      // uncapped: algorithms have no physical floor)
+      // mix and kW per accelerator included) times software gains (blended
+      // inference/training)
       const startW = GLOBAL_PARAMS.brainEquivalency?.startingWattsPerBrainEquiv ?? 500;
       const e = getEfficiencyMultipliers(month, efficiencyAssumptions, effCache, results.warnings, warnedSet);
       const software = Math.sqrt((e.S_inference / Math.max(e.M_inference, EPSILON)) * (e.S_training / Math.max(e.M_training, EPSILON)));
       const fleetTok0 = results.fleet.fleetTokPerKwhM[0] || fleetTokNow;
       const hwRatio = fleetTokNow / Math.max(fleetTok0, EPSILON) * fleetEff / Math.max(inferenceEff, EPSILON);
-      results.fleet.wattsPerBrainEquiv.push(startW / Math.max(software * softEfficiencyCap(hwRatio, MAX_EFFICIENCY_GAIN), EPSILON));
-      results.fleet.hardwarePastKnee.push(hwRatio > MAX_EFFICIENCY_GAIN);
+      // Both ceilings are already in these numbers: each vintage's rate is
+      // capped when bought and the software gain is capped in the multipliers
+      results.fleet.wattsPerBrainEquiv.push(startW / Math.max(software * hwRatio, EPSILON));
+      // Share of each ceiling used by the newest hardware and current software
+      results.fleet.hardwareLimitShare.push(saturate((e.H * e.H_memory) / Math.max(e.KW, EPSILON), HARDWARE_PER_WATT_CEILING) / HARDWARE_PER_WATT_CEILING);
+      results.fleet.softwareLimitShare.push((e.S_inference / Math.max(e.M_inference, EPSILON)) / SOFTWARE_CEILING);
     }
     results.fleet.frontierTokPerKwhM.push(frontierTok0 * req.hwIndex / Math.max(req.kwIndex || 1, EPSILON));
     results.fleet.frontierTrainingIndex.push(req.trainingIndex);

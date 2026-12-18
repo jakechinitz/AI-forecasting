@@ -103,7 +103,8 @@ const BRAIN_COLUMNS = [
   { valueKey: 'cumulativeGain', label: 'Cumulative Eff. (x)', format: v => v < 1000 ? v.toFixed(1) + 'x' : (v / 1000).toFixed(1) + 'Kx' },
   { valueKey: 'wattsPerBrainEquiv', label: 'W per Brain-Equiv', format: v => v >= 1000 ? (v / 1000).toFixed(1) + ' kW' : v >= 10 ? v.toFixed(0) + ' W' : v >= 1 ? v.toFixed(1) + ' W' : v >= 0.01 ? v.toFixed(2) + ' W' : (v * 1000).toFixed(1) + ' mW' },
   { valueKey: 'brainEfficiencyPct', label: '% of Brain Eff.', format: v => v < 1 ? v.toFixed(2) + '%' : v < 100 ? v.toFixed(1) + '%' : v.toFixed(0) + '%', help: `Human brain = ${GLOBAL_PARAMS.brainEquivalency.humanBrainWatts}W` },
-  { valueKey: 'atAsymptote', label: 'Hardware', format: v => v ? 'PAST KNEE' : 'below knee' }
+  { valueKey: 'hardwareLimitShare', label: 'Hardware limit used', format: v => (v * 100).toFixed(v < 0.1 ? 1 : 0) + '%', help: `New chips, ops per joule; ceiling ${GLOBAL_PARAMS.efficiencyLimits.hardwarePerWatt}x` },
+  { valueKey: 'softwareLimitShare', label: 'Software limit used', format: v => (v * 100).toFixed(v < 0.1 ? 1 : 0) + '%', help: `Compute per token; ceiling ${GLOBAL_PARAMS.efficiencyLimits.software.toLocaleString('en-US')}x` }
 ];
 
 function AssumptionsTab({ assumptions, onBuildChange, gapOverride, onAssumptionChange, onRunSimulation, isSimulating, results }) {
@@ -413,8 +414,7 @@ function AssumptionsTab({ assumptions, onBuildChange, gapOverride, onAssumptionC
   const brainEquivalency = useMemo(() => {
     // Fleet-average facility watts per brain-equivalent at each block's end,
     // from the engine (fleet hardware tokens/kWh incl. vintage mix and kW per
-    // accelerator, past its physical knee with diminishing returns) times
-    // software gains, which have no physical floor
+    // accelerator, times software gains; both flatten toward their ceilings)
     const series = results?.fleet?.wattsPerBrainEquiv || [];
     const startingWatts = BRAIN.startingWattsPerBrainEquiv;
     const perBlock = {};
@@ -424,12 +424,17 @@ function AssumptionsTab({ assumptions, onBuildChange, gapOverride, onAssumptionC
       cum += (BLOCK_YEARS[idx] || 1) * 12;
       const w = series.length ? series[Math.min(cum - 1, series.length - 1)] : startingWatts;
       const wattsPerBrainEquiv = w;
-      const atAsymptote = !!results?.fleet?.hardwarePastKnee?.[Math.min(cum - 1, series.length - 1)];
+      const at = (key) => results?.fleet?.[key]?.[Math.min(cum - 1, series.length - 1)] ?? 0;
+      const hardwareLimitShare = at('hardwareLimitShare');
+      const softwareLimitShare = at('softwareLimitShare');
+      // "At the limit" once either gain has used half its ceiling
+      const atAsymptote = Math.max(hardwareLimitShare, softwareLimitShare) >= 0.5;
       if (atAsymptote && firstKneeIdx < 0) firstKneeIdx = idx;
       perBlock[block.key] = {
         cumulativeGain: startingWatts / wattsPerBrainEquiv,
         wattsPerBrainEquiv,
         brainEfficiencyPct: (BRAIN.humanBrainWatts / wattsPerBrainEquiv) * 100,
+        hardwareLimitShare, softwareLimitShare,
         atAsymptote
       };
     });
@@ -724,7 +729,7 @@ function AssumptionsTab({ assumptions, onBuildChange, gapOverride, onAssumptionC
                 </td>
                 {BRAIN_COLUMNS.map(col => (
                   <td key={col.label} className="assumptions-input-cell">
-                    <span className={`assumptions-metric${col.valueKey === 'atAsymptote' && data[col.valueKey] ? ' asymptote-label' : ''}`}>
+                    <span className={`assumptions-metric${/LimitShare$/.test(col.valueKey) && data[col.valueKey] >= 0.5 ? ' asymptote-label' : ''}`}>
                       {col.format(data[col.valueKey])}
                     </span>
                   </td>
@@ -1115,8 +1120,10 @@ function AssumptionsTab({ assumptions, onBuildChange, gapOverride, onAssumptionC
               facility watts (incl. cooling): {BRAIN.startingWattsPerBrainEquiv >= 1000 ? `${(BRAIN.startingWattsPerBrainEquiv / 1000).toFixed(1)} kW` : `${BRAIN.startingWattsPerBrainEquiv} W`} per brain-equivalent
               of cognitive work in Jan 2026, improving with the fleet's own hardware efficiency (vintage mix,
               power per accelerator) and software gains. New hardware runs ~1.5-2× better than the fleet.
-              Hardware gains per watt slow at a physical knee (energy per operation); algorithmic
-              gains have no physical floor, so they keep compounding.
+              Both gains flatten toward a ceiling: hardware at {GLOBAL_PARAMS.efficiencyLimits.hardwarePerWatt}× today&apos;s operations
+              per joule (energy per switch and per bit moved), software at {GLOBAL_PARAMS.efficiencyLimits.software.toLocaleString('en-US')}× less
+              compute per token (a model of a given capability can only be shrunk so far). The last two
+              columns show how much of each ceiling has been used.
             </p>
             {renderBrainEquivalencyTable()}
           </div>
