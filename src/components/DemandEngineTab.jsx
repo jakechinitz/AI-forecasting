@@ -460,7 +460,7 @@ function DemandEngineTab({ results, assumptions }) {
               <li>M<sub>t</sub> = (1-m)<sup>t/12</sup> -- Model efficiency (compute/token) decreases</li>
               <li>S<sub>t</sub> = (1+s)<sup>t/12</sup> -- Systems throughput increases</li>
               <li>Normalized tokens weight fresh input, cached input and output against the opening mix, then divide by software gains. Training and inference use separate hardware curves.</li>
-              <li>Human brain = {BRAIN.humanBrainWatts}W; hardware per watt slows at a physical knee, algorithmic gains are uncapped</li>
+              <li>Human brain = {BRAIN.humanBrainWatts}W; hardware per watt and compute per token both flatten toward physical ceilings</li>
             </ul>
           </div>
         </div>

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { runSimulation } from '../src/engine/calculations.js';
+import { runSimulation, saturate, HARDWARE_PER_WATT_CEILING, SOFTWARE_CEILING } from '../src/engine/calculations.js';
 import { inferenceWork, mixedRate } from '../src/engine/workload.js';
 import { GLOBAL_PARAMS, FLEET_ANCHOR, HOURS_PER_MONTH, SCENARIOS, TOKEN_MIX, OPENING_TOKEN_SHARES, workPerToken } from '../src/data/assumptions.js';
 
@@ -144,4 +144,35 @@ test('construction and equipment spending reconcile even with variable permit de
       near(fleet.underConstructionGW[i], fleet.underConstructionGW[i - 1] + fleet.startsGW[i] - fleet.completionsGW[i]);
     }
   }
+});
+
+test('efficiency gains flatten at the hardware and software ceilings', () => {
+  // Shape: follows the input far below the ceiling, never passes it
+  near(saturate(0), 0);
+  assert.ok(saturate(10, 1000) > 9.99 && saturate(10, 1000) < 10);
+  assert.ok(saturate(1e9, 1000) <= 1000 && saturate(1e9, 1000) > 999);
+  assert.ok(saturate(2000, 1000) > saturate(1000, 1000));
+
+  // The ceilings barely touch 2026-30 and leave base compute demand alone
+  // (price elasticity 1: fewer, dearer tokens), but they do bind by 2045
+  const last = base.fleet.softwareLimitShare.length - 1;
+  assert.ok(base.fleet.softwareLimitShare[59] < 0.05 && base.fleet.hardwareLimitShare[59] < 0.05);
+  assert.ok(base.fleet.softwareLimitShare[last] > 0.9 && base.fleet.softwareLimitShare[last] <= 1);
+  assert.ok(base.fleet.hardwareLimitShare[last] < 0.5);
+
+  // No rate setting can push past them: gains 3x faster in log terms
+  const fast = runSimulation({}, { scaling: { softwareEfficiency: { factor: 3 }, hardwareEfficiency: { factor: 3 } } });
+  const opening = FLEET_ANCHOR.vintages.at(-1).tokensPerKwhM;
+  // Brain watts are a fleet average: the opening fleet is older than the
+  // Jan-2026 frontier the hardware ceiling is measured from
+  const floorW = 500 / (SOFTWARE_CEILING * HARDWARE_PER_WATT_CEILING) * fast.fleet.fleetTokPerKwhM[0] / opening;
+  fast.fleet.softwareLimitShare.forEach((share, i) => {
+    assert.ok(share <= 1 + 1e-9, 'software past ceiling in month ' + i);
+    assert.ok(fast.fleet.hardwareLimitShare[i] <= 1 + 1e-9, 'hardware past ceiling in month ' + i);
+    assert.ok(fast.fleet.frontierTokPerKwhM[i] <= opening * HARDWARE_PER_WATT_CEILING * (1 + 1e-9));
+    assert.ok(fast.fleet.wattsPerBrainEquiv[i] >= floorW * (1 - 1e-6), 'brain watts below the floor in month ' + i);
+  });
+  assert.ok(fast.fleet.softwareLimitShare[last] > 0.99);
+  assert.ok(fast.fleet.hardwareLimitShare[last] > 0.9);
+  for (const row of fast.annual) assert.ok(Number.isFinite(row.aiRevenue) && Number.isFinite(row.totalCapex));
 });
